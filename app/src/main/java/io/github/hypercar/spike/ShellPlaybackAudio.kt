@@ -72,6 +72,20 @@ class ShellPlaybackAudio {
             return "route=0x${mask.toString(16)} active=$active muted=${audio.isStreamMute(AudioManager.STREAM_MUSIC)} volume=${audio.getStreamVolume(AudioManager.STREAM_MUSIC)}/${audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)} silent=$silent $recovery"
         }
 
+        /**
+         * Android 11：开始采集后媒体若仍不在 REMOTE_SUBMIX，立刻装上首选设备（单数版接口），
+         * 不等 5 秒静音检测，避免开头几秒声音留在手机扬声器。12+ 不调用。
+         */
+        @Synchronized fun preferCaptureRouteNow(): String {
+            if (released || routeAttempted || isCaptureRoute()) return ""
+            routeAttempted = true
+            return runCatching {
+                val lease = PlaybackRouteLease(audio)
+                routeLease = lease
+                lease.acquire()
+            }.getOrElse { "media route recovery failed: ${it.cause?.message ?: it.message}" }
+        }
+
         @Synchronized fun acquire(): String {
             if (released) return "capture released"
             repeat(50) {
@@ -116,22 +130,23 @@ class ShellPlaybackAudio {
             fun createRecord(): AudioRecord {
                 val builder = AudioRecord.Builder().setAudioSource(8).setAudioFormat(format)
                     .setBufferSizeInBytes(38400)
-                // AudioRecord.Builder.setContext 是 API 31；API 30 没有该方法，反射会抛
-                // NoSuchMethodException 让整个采集失败。30 上由框架按进程默认身份建录音。
+                // AudioRecord.Builder.setContext 是 API 31；API 30 没有该方法，改为在建录音期间
+                // 临时提供 com.android.shell 的 AppOps 身份（见 Api30ShellAudio）。
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
                         .invoke(builder, PlaybackAudioContext(context))
+                    return builder.build()
                 }
-                return builder.build()
+                return Api30ShellAudio.withShellOpPackage(context) { builder.build() }
             }
             val record = createRecord()
             recorder = record
             check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
-            record.startRecording()
-            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "not recording" }
+            Api30ShellAudio.startRecording(listOf(record))?.let { error(it) }
             val captureVolume = CaptureVolume(context)
             volume = captureVolume
-            val volumeStatus = captureVolume.acquire()
+            val routeStatus = if (Api30ShellAudio.active) captureVolume.preferCaptureRouteNow() else ""
+            val volumeStatus = captureVolume.acquire().let { if (routeStatus.isEmpty()) it else "$it; $routeStatus" }
             android.util.Log.i("HyperCar", "CARUI-AUDIO: $volumeStatus")
             val descriptors = ParcelFileDescriptor.createPipe()
             pipe = descriptors
@@ -142,7 +157,7 @@ class ShellPlaybackAudio {
             val current = Session(mediaRecorder, descriptors[1], owner, death, captureVolume)
             owner.linkToDeath(death, 0)
             session = current
-            status = "capturing 48000Hz stereo PCM16; $volumeStatus"
+            status = "capturing 48000Hz stereo PCM16; $volumeStatus${api30Detail()}"
             Thread({
                 try {
                     ParcelFileDescriptor.AutoCloseOutputStream(current.output).use { out ->
@@ -165,7 +180,7 @@ class ShellPlaybackAudio {
                             if (now - lastInspect >= 5_000) {
                                 val detail = runCatching { current.volume.inspect(!nonzero) }
                                     .getOrElse { "route inspection failed: ${it.cause?.message ?: it.message}" }
-                                status = "capturing 48000Hz stereo PCM16; $detail"
+                                status = "capturing 48000Hz stereo PCM16; $detail${api30Detail()}"
                                 android.util.Log.i("HyperCar", "CARUI-AUDIO: $detail")
                                 lastInspect = now
                                 nonzero = false
@@ -188,6 +203,8 @@ class ShellPlaybackAudio {
             null
         }
     }
+
+    private fun api30Detail(): String = Api30ShellAudio.lastStartDetail.let { if (it.isEmpty()) "" else "; $it" }
 
     @Synchronized
     fun hasActiveCapture(): Boolean = session != null

@@ -103,9 +103,12 @@ object CarAudioCapture {
         if (inputs != null && inputs.size == 2) split = true
         else {
             inputs?.forEach { runCatching { it.close() } }
+            // stopAudioCapture 会清掉分轨状态，先读出失败原因再停。
+            val splitStatus = if (uid != null) runCatching { SpikeShell.audioCaptureStatus() }.getOrNull() else null
             // No partial UID policy may coexist with the legacy all-playback sink.
             runCatching { SpikeShell.stopAudioCapture() }
-            if (preferSplit) HyperCarRepo.log("CARUI-AUDIO: split unavailable; fallback to one system mix, no separate navigation capture")
+            if (preferSplit) HyperCarRepo.log("CARUI-AUDIO: split unavailable; fallback to one system mix, no separate navigation capture" +
+                (splitStatus?.let { " ($it)" } ?: if (uid == null) " (map uid absent)" else ""))
             val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, -1) }.getOrNull()
             timed = capture != null
             inputs = capture ?: runCatching { SpikeShell.startAudioCapture(owner) }.getOrNull()?.let { arrayOf(it) }

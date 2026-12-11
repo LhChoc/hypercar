@@ -40,10 +40,8 @@ internal class SplitPlaybackAudio {
             val nav = policy.open(navigationRule)
             cleanup.own { nav.close() }
             val records = listOf(mediaInput.record, nav.record)
-            records.forEach { record ->
-                record.startRecording()
-                check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
-            }
+            // 12+ 与原逻辑相同（逐个 startRecording 一次）；Android 11 失败时借 shell 前台窗口重试。
+            Api30ShellAudio.startRecording(records)?.let { error("policy sink $it") }
             val pipes = records.map {
                 ParcelFileDescriptor.createPipe().also { pipe -> pipe.forEach { fd -> cleanup.own { fd.close() } } }
             }
@@ -52,7 +50,8 @@ internal class SplitPlaybackAudio {
             owner.linkToDeath(death, 0)
             check(owner.isBinderAlive && current.live.get()) { "capture owner no longer alive" }
             session = current
-            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK"
+            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK" +
+                Api30ShellAudio.lastStartDetail.let { if (it.isEmpty()) "" else "; $it" }
             records.forEachIndexed { lane, record ->
                 Thread({ read(current, lane, record, pipes[lane][1], timedMedia && lane == 0) },
                     if (lane == 0) "hypercar-media-policy" else "hypercar-nav-policy")
@@ -110,7 +109,11 @@ internal class SplitPlaybackAudio {
                     val recordBuilder = AudioRecord.Builder()
                     AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(recordBuilder, shell)
                     contextualSink.invoke(policy, mix, recordBuilder)
-                } else policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
+                } else Api30ShellAudio.withShellOpPackage(shell) {
+                    // Android 11 的 createAudioRecordSink(mix) 内部走 AudioRecord 构造器，AppOps 包名取
+                    // ActivityThread.currentOpPackageName()；12+ 时 withShellOpPackage 直通。
+                    policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
+                }
                 val record = sink as? AudioRecord ?: error("policy sink unavailable")
                 cleanup.own { record.release() }
                 cleanup.own { record.stop() }
