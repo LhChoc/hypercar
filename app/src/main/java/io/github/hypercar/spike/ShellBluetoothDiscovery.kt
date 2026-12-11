@@ -4,9 +4,11 @@ import android.bluetooth.BluetoothAdapter
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
+import androidx.annotation.RequiresApi
 import io.github.hypercar.bluetooth.DiscoverabilityLease
 import java.time.Duration
 import java.io.BufferedReader
@@ -101,29 +103,43 @@ internal class ShellBluetoothDiscovery {
     internal class AdapterPort(context: Context?) : DiscoverabilityLease.Port {
         private val adapter: BluetoothAdapter
         init {
-            // Headless shell 不一定初始化蓝牙模块；否则 getDefaultAdapter 会静默返回 null。
-            val init = Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
-            synchronized(ShellBluetoothDiscovery::class.java) {
-                if (init.getMethod("getBluetoothServiceManager").invoke(null) == null) {
-                    val service = Class.forName("android.os.BluetoothServiceManager")
-                    init.getMethod("setBluetoothServiceManager", service).invoke(null, service.getConstructor().newInstance())
-                }
-            }
-            val attribution = AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build()
-            val create = BluetoothAdapter::class.java.declaredMethods.firstOrNull {
-                it.name == "createAdapter" && it.parameterTypes.size == 1 &&
-                    (it.parameterTypes[0] == Context::class.java || it.parameterTypes[0] == AttributionSource::class.java)
-            } ?: error("系统未提供适配的蓝牙入口")
-            create.isAccessible = true
-            val argument = if (create.parameterTypes[0] == Context::class.java) {
-                object : ContextWrapper(context ?: error("缺少 shell Context")) {
-                    override fun getPackageName() = "com.android.shell"
-                    override fun getOpPackageName() = "com.android.shell"
-                    override fun getAttributionSource() = attribution
-                }
-            } else attribution
-            adapter = create.invoke(null, argument) as? BluetoothAdapter ?: error("蓝牙适配器不可用")
+            adapter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) attributedAdapter(context)
+                else legacyAdapter()
             check(adapter.isEnabled) { "蓝牙未开启" }
+        }
+
+        private companion object {
+            // API 30 没有 AttributionSource / BluetoothFrameworkInitializer。Android 11 的
+            // getDefaultAdapter 直接向 ServiceManager 取 bluetooth_manager，headless shell 可用，
+            // 调用身份即本进程的 shell UID。
+            @Suppress("DEPRECATION")
+            fun legacyAdapter(): BluetoothAdapter = BluetoothAdapter.getDefaultAdapter() ?: error("蓝牙适配器不可用")
+
+            @RequiresApi(Build.VERSION_CODES.S)
+            fun attributedAdapter(context: Context?): BluetoothAdapter {
+                // Headless shell 不一定初始化蓝牙模块；否则 getDefaultAdapter 会静默返回 null。
+                val init = Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
+                synchronized(ShellBluetoothDiscovery::class.java) {
+                    if (init.getMethod("getBluetoothServiceManager").invoke(null) == null) {
+                        val service = Class.forName("android.os.BluetoothServiceManager")
+                        init.getMethod("setBluetoothServiceManager", service).invoke(null, service.getConstructor().newInstance())
+                    }
+                }
+                val attribution = AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build()
+                val create = BluetoothAdapter::class.java.declaredMethods.firstOrNull {
+                    it.name == "createAdapter" && it.parameterTypes.size == 1 &&
+                        (it.parameterTypes[0] == Context::class.java || it.parameterTypes[0] == AttributionSource::class.java)
+                } ?: error("系统未提供适配的蓝牙入口")
+                create.isAccessible = true
+                val argument = if (create.parameterTypes[0] == Context::class.java) {
+                    object : ContextWrapper(context ?: error("缺少 shell Context")) {
+                        override fun getPackageName() = "com.android.shell"
+                        override fun getOpPackageName() = "com.android.shell"
+                        override fun getAttributionSource() = attribution
+                    }
+                } else attribution
+                return create.invoke(null, argument) as? BluetoothAdapter ?: error("蓝牙适配器不可用")
+            }
         }
 
         // Executed in the Shizuku UserService with shell UID, not the application process.
@@ -141,6 +157,12 @@ internal class ShellBluetoothDiscovery {
             return when (result) { is Duration -> result.seconds; is Number -> result.toLong(); else -> error("无法读取蓝牙超时") }
         }
         override fun setTimeoutSeconds(seconds: Long) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                // API 30 只有隐藏的 setDiscoverableTimeout(int)（返回 void）；Duration 版本是 API 33。
+                val legacy = BluetoothAdapter::class.java.getMethod("setDiscoverableTimeout", Int::class.javaPrimitiveType)
+                checked(legacy.invoke(adapter, seconds.toInt()))
+                return
+            }
             val method = BluetoothAdapter::class.java.methods.firstOrNull {
                 it.name == "setDiscoverableTimeout" && it.parameterTypes.contentEquals(arrayOf(Duration::class.java))
             } ?: error("系统不支持有界可发现超时")

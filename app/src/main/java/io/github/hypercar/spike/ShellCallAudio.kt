@@ -999,9 +999,13 @@ internal class ShellCallAudio(
             val journalOwner = Any()
             val endpoint = ShellCallEndpoint(callIdentity, callId, lifetime, ::ensureOutputWatchdog)
             val outputMute = LocalCallMute({ System.nanoTime() / 1_000_000 }, {
-                val device = manager.communicationDevice?.type
-                manager.mode == AudioManager.MODE_IN_CALL &&
-                    (device == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || device == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+                // getCommunicationDevice 是 API 31。API 30 也没有 PSTN 通话音频拦截，open() 在
+                // isPstnCallAudioInterceptable 处已失败；这里按“不在听筒/扬声器”处理，不做本地静音。
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val device = manager.communicationDevice?.type
+                    manager.mode == AudioManager.MODE_IN_CALL &&
+                        (device == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || device == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+                } else false
             }, { manager.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, { setHandsetMute(manager, it) },
                 { trace("$it token=$token offer=$offer") }, { state ->
                     persistLocalMute(journalOwner, localRecoveryScope, callId, telecomPid, state)
@@ -1101,7 +1105,10 @@ internal class ShellCallAudio(
             return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
         }
         val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER, Build.DEVICE, Build.VERSION.SDK_INT)
-        val startThresholdFrames = if (prefillBeforePlay) active.track.startThresholdInFrames else null
+        // getStartThresholdInFrames 是 API 31；预填只在 SDK 36 机型启用，显式守卫供 lint 识别。
+        val startThresholdFrames = if (prefillBeforePlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            active.track.startThresholdInFrames
+        } else null
         val bufferFrames = if (prefillBeforePlay) active.track.bufferSizeInFrames else null
         val prefillSilence = if (startThresholdFrames != null && bufferFrames != null) {
             ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)

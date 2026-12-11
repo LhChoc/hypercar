@@ -254,11 +254,16 @@ class SpikeCaster(
             // 把编码器输入面的帧率钉到配置值：设备/虚拟屏是 90Hz 时 Compose 会按 90 出帧，
             // 不钉要么被发送端丢帧成 45fps 抖动，要么 90~110fps 压垮 AirPlay 接收端。
             runCatching {
-                surface.setFrameRate(
-                    fps.toFloat(),
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ALWAYS,
-                )
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    surface.setFrameRate(
+                        fps.toFloat(),
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ALWAYS,
+                    )
+                } else {
+                    // API 30 只有两参数版本（默认仅无缝切换），CHANGE_FRAME_RATE_ALWAYS 是 API 31。
+                    surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                }
             }
             val ht = HandlerThread("hypercar-spike-enc")
             thread = ht

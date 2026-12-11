@@ -1,10 +1,14 @@
 package io.github.hypercar.iap2
 
 import android.content.Context
+import android.os.Build
+import android.telephony.PhoneStateListener
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import androidx.annotation.RequiresApi
 import io.github.hypercar.shizuku.ShizukuTools
+import java.util.concurrent.Executor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -145,11 +149,36 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
 
     /** Android's polling APIs can return IDLE after IPC failure. Use confirmed per-SIM callbacks. */
     private class CellularCallCallbacks(private val context: Context) {
-        private class Listener : TelephonyCallback(), TelephonyCallback.CallStateListener {
-            @Volatile var state: Int? = null
-            override fun onCallStateChanged(state: Int) { this.state = state }
+        private interface Listener {
+            val state: Int?
+            fun register()
+            fun unregister()
         }
-        private val listeners = mutableMapOf<Int, Pair<TelephonyManager, Listener>>()
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private class CallbackListener(private val phone: TelephonyManager) :
+            TelephonyCallback(), TelephonyCallback.CallStateListener, Listener {
+            @Volatile override var state: Int? = null
+            override fun onCallStateChanged(state: Int) { this.state = state }
+            override fun register() = phone.registerTelephonyCallback({ it.run() }, this)
+            override fun unregister() = phone.unregisterTelephonyCallback(this)
+        }
+
+        // Android 11 没有 TelephonyCallback：按订阅的 TelephonyManager 用 PhoneStateListener 监听，
+        // 注册后同样会立即回调一次当前状态。
+        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+        private class LegacyListener(private val phone: TelephonyManager) :
+            PhoneStateListener(Executor { it.run() }), Listener {
+            @Volatile override var state: Int? = null
+            override fun onCallStateChanged(state: Int, phoneNumber: String?) { this.state = state }
+            override fun register() = phone.listen(this, PhoneStateListener.LISTEN_CALL_STATE)
+            override fun unregister() = phone.listen(this, PhoneStateListener.LISTEN_NONE)
+        }
+
+        private fun listenerFor(phone: TelephonyManager): Listener =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) CallbackListener(phone) else LegacyListener(phone)
+
+        private val listeners = mutableMapOf<Int, Listener>()
         private var simRevision = -1L
 
         @Suppress("MissingPermission")
@@ -167,15 +196,14 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
             }
             val ids = subscriptions.activeSubscriptionInfoList?.map { it.subscriptionId }?.toSet() ?: return null
             for (id in listeners.keys.toSet() - ids) {
-                listeners.remove(id)?.let { (phone, listener) -> phone.unregisterTelephonyCallback(listener) }
+                listeners.remove(id)?.unregister()
             }
             for (id in ids - listeners.keys) {
-                val phone = manager.createForSubscriptionId(id)
-                val listener = Listener()
-                phone.registerTelephonyCallback({ it.run() }, listener)
-                listeners[id] = phone to listener
+                val listener = listenerFor(manager.createForSubscriptionId(id))
+                listener.register()
+                listeners[id] = listener
             }
-            val observed = ids.mapNotNull { listeners[it]?.second?.let { listener -> listener to listener.state } }
+            val observed = ids.mapNotNull { listeners[it]?.let { listener -> listener to listener.state } }
             val states = observed.map { it.second }
             val state = when {
                 TelephonyManager.CALL_STATE_RINGING in states -> Iap2CallState.RINGING
@@ -190,7 +218,7 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
         }.getOrNull()
 
         fun close() {
-            listeners.values.forEach { (phone, listener) -> runCatching { phone.unregisterTelephonyCallback(listener) } }
+            listeners.values.forEach { listener -> runCatching { listener.unregister() } }
             listeners.clear()
         }
     }

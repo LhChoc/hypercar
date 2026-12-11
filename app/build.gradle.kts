@@ -27,9 +27,11 @@ android {
 
     defaultConfig {
         applicationId = "io.github.hypercar"
-        // minSdk 31：静默连车机热点（cmd wifi connect-network）与 FGS connectedDevice
-        // 豁免链路在 Android 12+ 才完整；HyperOS4（Android 17/SDK 37）向下兼容。
-        minSdk = 31
+        // minSdk 30：android11 分支为一加 7 Pro（Android 11）降级。API 31+ 能力
+        // （BLUETOOTH_CONNECT/SCAN、TelephonyCallback、setCommunicationDevice、
+        // NetworkCallback(flags)、CompanionDevice presence 等）在调用处按
+        // Build.VERSION.SDK_INT 分支；静默连车机热点与 FGS 豁免链路在 Android 12+ 才完整。
+        minSdk = 30
         // targetSdk 34：与 cardeck 一致——Android 15+ 对 mediaProjection FGS 的
         // 额外 AppOps 校验、以及悬浮窗可见性补充条款都不触发（HyperOS4 实测宽容）。
         targetSdk = 34
@@ -111,6 +113,13 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+    lint {
+        // android11-debug CI 传 -Phypercar.lintApiOnly=true：只跑 API 级别相关检查，
+        // NewApi（error）漏掉版本判断即失败；其它既有 lint 问题不在这条流水线拦截。
+        if (providers.gradleProperty("hypercar.lintApiOnly").orNull == "true") {
+            checkOnly += setOf("NewApi", "InlinedApi", "UnusedAttribute")
         }
     }
 }

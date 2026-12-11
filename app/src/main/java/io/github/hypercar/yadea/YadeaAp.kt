@@ -20,6 +20,7 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.util.Log
 import io.github.hypercar.bluetooth.BtProfiles
+import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.settings.SettingsStore
 import java.io.Closeable
 import java.io.IOException
@@ -104,9 +105,8 @@ internal object YadeaAp {
 
     @SuppressLint("MissingPermission")
     fun bondedDevices(context: Context): List<YadeaBleDevice> {
-        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
-            PackageManager.PERMISSION_GRANTED
-        ) return emptyList()
+        // Android 11 没有 BLUETOOTH_CONNECT（恒判拒），读取已配对设备只需安装时的 BLUETOOTH。
+        if (!AppPermissions.hasBluetoothConnect(context)) return emptyList()
         val adapter = BluetoothAdapter.getDefaultAdapter() ?: return emptyList()
         val bonded = try {
             adapter.bondedDevices ?: return emptyList()

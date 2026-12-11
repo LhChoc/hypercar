@@ -1,0 +1,153 @@
+# HyperCar android11 分支 —— Android 11（API 30）降级构建，产出 Debug APK。
+#
+# 用途：一加 7 Pro（Android 11，arm64-v8a）连接宝马 ID8.5 无线 CarPlay（自绘 UI 模式）。
+# 与 android-ci.yml 的差异：
+#   - 只构建 Debug（AGP 自动生成的 debug 证书签名），不需要任何签名 Secrets，不发布 Release；
+#   - Rust 核心层只编 arm64-v8a，NDK 平台级别 30（与 minSdk 30 对齐）；
+#   - 额外跑 :app:lintDebug，只启用 API 级别检查（NewApi 等），拦截漏加的 SDK_INT 判断。
+#
+# 版本号同样读取仓库根 version.properties；CI 不递增。
+name: Build Android 11 Debug APK
+
+on:
+  push:
+    branches: [android11]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android11-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 构建 Android 11 Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # AGP 8.5 要求 JDK 17，且与 app/build.gradle.kts 的 jvmTarget 一致
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ---- Rust 核心层：仅 arm64-v8a，平台级别 30 ----
+      - name: 安装 Rust（aarch64-linux-android 目标）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: 安装 NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          link-to-sdk: true
+
+      - name: 缓存 cargo-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}
+
+      - name: 安装 cargo-ndk
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+
+      # 与 android-ci.yml 分开缓存：平台级别不同，产物不能混用
+      - name: 缓存 rust-core 编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            rust-core/target
+          key: rust-core-api30-${{ runner.os }}-${{ hashFiles('rust-core/Cargo.toml', 'rust-core/Cargo.lock') }}
+          restore-keys: rust-core-api30-${{ runner.os }}-
+
+      # 平台级别用长参数 --platform：cargo-ndk 3.x 的短参数是 -p，4.x 改成了 -P，
+      # 4.x 里的 -p 会被当成 cargo 的 --package 透传，长参数在两个版本里含义一致。
+      - name: 编译 Rust 核心层 → jniLibs（arm64-v8a，API 30）
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CMAKE_GENERATOR: Ninja
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: |
+          set -eu
+          command -v cmake
+          command -v ninja
+          cargo ndk --version
+          cd rust-core
+          cargo ndk -t arm64-v8a --platform 30 -o ../app/src/main/jniLibs build --release
+          ls -la ../app/src/main/jniLibs/arm64-v8a/
+          test -f ../app/src/main/jniLibs/arm64-v8a/libhypercar_core.so
+
+      - name: 配置 Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 每台 runner 首次构建都会新生成 ~/.android/debug.keystore；签名一变，
+      # 手机上覆盖安装会报 INSTALL_FAILED_UPDATE_INCOMPATIBLE（只能卸载重装，丢配对记录）。
+      # 缓存它让各次 Debug 包证书保持一致（缓存 7 天未访问会被 GitHub 回收）。
+      - name: 缓存 debug 签名证书
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: 构建 Debug APK
+        run: |
+          set -eu
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace
+
+      - name: 校验 APK
+        id: package
+        run: |
+          set -eu
+          ls -la app/build/outputs/apk/debug/
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          test -f "$APK" || { echo "::error::未找到 Debug APK"; exit 1; }
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libhypercar_core.so" \
+            || { echo "::error::APK 内缺少 libhypercar_core.so——cargo-ndk 产物未进入打包目录"; exit 1; }
+          VERSION=$(sed -n 's/^versionName=//p' version.properties | tr -d '[:space:]')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "### HyperCar ${VERSION}（Android 11 Debug）"
+            echo
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| APK | $(basename "$APK") |"
+            echo "| 大小 | $(du -h "$APK" | cut -f1) |"
+            echo "| SHA-256 | $(sha256sum "$APK" | cut -d' ' -f1) |"
+            echo
+            echo "安装：adb install -r $(basename "$APK")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperCar-${{ steps.package.outputs.version }}-android11-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: 'true'
+
+      # 放在出包之后：lint 报错时本次运行标红，但 APK 仍可下载
+      - name: Lint（API 兼容检查）
+        run: |
+          set -eu
+          ./gradlew :app:lintDebug -Phypercar.lintApiOnly=true --stacktrace
+
+      - name: 上传 Lint 报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-android11-debug-${{ github.sha }}
+          path: |
+            app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 14

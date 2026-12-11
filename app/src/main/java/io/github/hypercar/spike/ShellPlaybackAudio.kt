@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioManager
 import android.media.AudioTimestamp
+import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import java.io.OutputStream
@@ -115,8 +116,12 @@ class ShellPlaybackAudio {
             fun createRecord(): AudioRecord {
                 val builder = AudioRecord.Builder().setAudioSource(8).setAudioFormat(format)
                     .setBufferSizeInBytes(38400)
-                AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
-                    .invoke(builder, PlaybackAudioContext(context))
+                // AudioRecord.Builder.setContext 是 API 31；API 30 没有该方法，反射会抛
+                // NoSuchMethodException 让整个采集失败。30 上由框架按进程默认身份建录音。
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
+                        .invoke(builder, PlaybackAudioContext(context))
+                }
                 return builder.build()
             }
             val record = createRecord()

@@ -221,9 +221,11 @@ class Iap2InCallService : InCallService() {
         internal fun hasPhoneStatePermission(context: Context): Boolean =
             context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
 
-        internal fun hasManageOngoingCallsPermission(context: Context): Boolean = runCatching {
-            context.getSystemService(TelecomManager::class.java)?.hasManageOngoingCallsPermission() == true
-        }.getOrDefault(false)
+        // MANAGE_ONGOING_CALLS 是 Android 12 新增；Android 11 上伴生应用无此授权，按未授权处理。
+        internal fun hasManageOngoingCallsPermission(context: Context): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) runCatching {
+                context.getSystemService(TelecomManager::class.java)?.hasManageOngoingCallsPermission() == true
+            }.getOrDefault(false) else false
 
         internal fun access(context: Context): Iap2CallAccess = Iap2CallAccess(
             phoneState = hasPhoneStatePermission(context),

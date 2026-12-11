@@ -15,7 +15,7 @@ import androidx.core.content.ContextCompat
  *
  * 分版本（对照 WifiJoiner 注释）：
  *  - **Android 13+（API 33+）**：需 `NEARBY_WIFI_DEVICES`（本项目 manifest 已 `neverForLocation` 声明）。
- *  - **Android 12 / 12L（API 31-32）**：需 `ACCESS_FINE_LOCATION`，**且定位服务必须开启**——
+ *  - **Android 11 / 12 / 12L（API 30-32）**：需 `ACCESS_FINE_LOCATION`，**且定位服务必须开启**——
  *    只授权限不开定位，requestNetwork 照样失败。
  *
  * Shizuku 不再通过系统 connect-network 入网，因此有 Shizuku 时也必须满足这些权限。

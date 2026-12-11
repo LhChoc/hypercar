@@ -1,6 +1,5 @@
 package io.github.hypercar.bluetooth
 
-import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
@@ -10,14 +9,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import io.github.hypercar.perm.AppPermissions
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
@@ -79,8 +79,7 @@ object BtProfiles {
 
     /** Call off the main thread. Missing permission, proxy or transition state is unknown. */
     internal fun classicAudioState(context: Context, address: String): Pair<Boolean, Boolean>? {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
-            PackageManager.PERMISSION_GRANTED) return null
+        if (!AppPermissions.hasBluetoothConnect(context)) return null
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter ?: return null
         val device = runCatching { adapter.getRemoteDevice(address.uppercase(Locale.US)) }.getOrNull() ?: return null
         fun connected(profile: Int): Boolean? {
@@ -358,7 +357,7 @@ internal class CarPbapStatus(context: Context, private val address: String) :
 
     fun connectionState(): CarPbapReadings.Sample? {
         val (before, proxy) = synchronized(lock) {
-            if (closed || app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return null
+            if (closed || !AppPermissions.hasBluetoothConnect(app)) return null
             readings.snapshot() to profileProxy?.takeIf { available }
         }
         val listedConnected = before.reported != false && proxy != null && runCatching {
@@ -583,7 +582,9 @@ internal class CarHfpAudio(context: Context, private val address: String, privat
         val active = synchronized(lock) { if (closed || !current()) return null else headset }
         val before = route.snapshot()
         val profileSco = active?.takeIf { it.available }?.let { querySco(it.proxy) }
-        val selectedSco = if (profileSco == true) null else selectedCallSco()
+        // 通话路由的 communicationDevice 是 Android 12 新增；11 上只剩 HEADSET 代理的读数，路由状态按未知处理。
+        val selectedSco = if (profileSco == true) null
+            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) selectedCallSco() else null
         return synchronized(lock) {
             if (closed || headset !== active) return@synchronized null
             route.reconcileObservation(before, profileSco, selectedSco)
@@ -591,6 +592,7 @@ internal class CarHfpAudio(context: Context, private val address: String, privat
     }
 
     @Suppress("DEPRECATION") // The audio service's SCO state distinguishes an available port from active audio.
+    @RequiresApi(Build.VERSION_CODES.S)
     private fun selectedCallSco(): Boolean? {
         val manager = audio ?: return null
         return runCatching {

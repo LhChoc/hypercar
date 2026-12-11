@@ -1,4 +1,4 @@
-﻿package io.github.hypercar.perm
+package io.github.hypercar.perm
 
 import android.Manifest
 import android.app.AppOpsManager
@@ -77,10 +77,15 @@ object AppPermissions {
 
     /** 某组在**当前系统版本**下实际需要申请的运行时权限。 */
     fun perms(group: PermGroup): Array<String> = when (group) {
+        // Android 11（API 30）没有「附近设备」运行时权限：BLUETOOTH/BLUETOOTH_ADMIN 是安装时
+        // 普通权限，扫描与 Wi-Fi specifier 走 Location 组。向 30 申请 BLUETOOTH_CONNECT 会被
+        // 系统立即判拒，权限页因此永远停在「未授权」。
         PermGroup.Nearby -> buildList {
-            add(Manifest.permission.BLUETOOTH_CONNECT)
-            add(Manifest.permission.BLUETOOTH_SCAN)
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.BLUETOOTH_SCAN)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }.toTypedArray()
 
         PermGroup.Location -> arrayOf(
@@ -141,6 +146,54 @@ object AppPermissions {
     private const val PREFS = "hypercar_permissions"
     private const val KEY_PROMPTED = "onboarding_prompted"
     private const val KEY_OPTIONAL_DISMISSED = "optional_dismissed"
+
+    // ------------------------------------------------------------ 分版本单项判断
+    // Android 11 上 checkSelfPermission(BLUETOOTH_CONNECT/SCAN/ADVERTISE) 恒为 DENIED
+    // （权限在 30 上不存在），直接比较会让蓝牙链路误判「缺权限」而整体放弃。
+    // 所有调用点统一走下面这些函数。
+
+    private fun granted(context: Context, permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    /** 读取已配对设备、名称/地址、RFCOMM、Profile 代理：31+ 要 BLUETOOTH_CONNECT，30 安装即有 BLUETOOTH。 */
+    fun hasBluetoothConnect(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || granted(context, Manifest.permission.BLUETOOTH_CONNECT)
+
+    /** 经典蓝牙发现 / BLE 扫描：31+ 要 BLUETOOTH_SCAN，30 需要 ACCESS_FINE_LOCATION。 */
+    fun hasBluetoothScan(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            granted(context, Manifest.permission.BLUETOOTH_SCAN)
+        } else {
+            granted(context, Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    /** BLE 广播与可被发现：31+ 要 BLUETOOTH_ADVERTISE，30 只需安装时的 BLUETOOTH_ADMIN。 */
+    fun hasBluetoothAdvertise(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || granted(context, Manifest.permission.BLUETOOTH_ADVERTISE)
+
+    /** Wi-Fi specifier / P2P：33+ 要 NEARBY_WIFI_DEVICES，30–32 需要 ACCESS_FINE_LOCATION。 */
+    fun hasNearbyWifi(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            granted(context, Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            granted(context, Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    /** 申请蓝牙连接权限时实际要弹的列表；30 上为空（无需申请）。 */
+    fun bluetoothConnectRequest(): Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) arrayOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyArray()
+
+    /** 申请蓝牙广播权限时实际要弹的列表；30 上为空（无需申请）。 */
+    fun bluetoothAdvertiseRequest(): Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE) else emptyArray()
+
+    /** 申请 Wi-Fi 附近设备权限时实际要弹的列表；30–32 退回精确定位。 */
+    fun nearbyWifiRequest(): Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
 
     fun isGranted(context: Context, group: PermGroup): Boolean {
         val list = perms(group)

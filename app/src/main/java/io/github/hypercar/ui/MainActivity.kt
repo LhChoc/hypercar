@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
+@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.ui
 
 import androidx.compose.ui.platform.LocalConfiguration
@@ -7,7 +7,6 @@ import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -181,7 +180,8 @@ class MainActivity : ComponentActivity() {
                 pendingDiscoverability != null || !stillWaiting() || !state.takeOwnership()) return@withContext
             val request = DiscoverabilityRequest(stillWaiting, state)
             pendingDiscoverability = request
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED) {
+            // Android 11 没有 BLUETOOTH_ADVERTISE（30 上恒判拒），可发现确认只需安装时的 BLUETOOTH_ADMIN。
+            if (AppPermissions.hasBluetoothAdvertise(this@MainActivity)) {
                 launchDiscoverability(request)
             } else {
                 runCatching {

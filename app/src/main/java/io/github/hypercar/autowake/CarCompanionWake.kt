@@ -233,6 +233,7 @@ object CarCompanionWake {
         return removed
     }
 
+    @androidx.annotation.RequiresApi(33)
     fun appeared(context: Context, info: AssociationInfo) {
         if (!supported(context) || !HyperCarRepo.automaticConnectionAllowed) return
         val address = info.deviceMacAddress?.toString() ?: return

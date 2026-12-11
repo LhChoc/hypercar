@@ -11,6 +11,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -341,7 +342,8 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
             .build()
         try {
             check(output.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack initialization failed" }
-            output.setStartThresholdInFrames(1)
+            // setStartThresholdInFrames 为 API 31；Android 11 保留默认起播门限（首次填满缓冲后起播）。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) output.setStartThresholdInFrames(1)
             output.addOnRoutingChangedListener(routingListener, mainHandler)
             return output
         } catch (error: RuntimeException) {

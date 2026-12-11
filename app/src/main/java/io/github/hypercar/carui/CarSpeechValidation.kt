@@ -1,6 +1,7 @@
 package io.github.hypercar.carui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -110,6 +111,8 @@ object CarSpeechValidation {
         if (!valid(c)) { finish(c); return }
         mutable.value = State(CarUiText(R.string.car_speech_checking), active = true)
         runCatching {
+            // 外部音源 EXTRA_AUDIO_SOURCE* 是 API 33 常量；与 component() 相同的提示，显式守卫供 lint 识别。
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) throw CarUiTextError(CarUiText(R.string.car_speech_android_13), context)
             val service = component(context)
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 throw CarUiTextError(CarUiText(R.string.car_speech_mic_permission), context)
@@ -212,6 +215,8 @@ object CarSpeechValidation {
         if (old != null) { retire(old); capture = null }
         main.post { old?.let { stopInput(it); close(it) }; mutable.value = State() }
     }
+    // ERROR_LANGUAGE_* 为 API 31 常量，编译期内联；低版本识别服务不会回报这些码。
+    @SuppressLint("InlinedApi")
     private fun errorLabel(code: Int): CarUiText = when (code) {
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> CarUiText(R.string.car_speech_no_permission)
         SpeechRecognizer.ERROR_NO_MATCH -> CarUiText(R.string.car_speech_no_match)

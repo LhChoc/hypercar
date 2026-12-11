@@ -309,7 +309,7 @@ private fun P2pScanDialog(
                 InstrumentNameFilter(filterNames, enabled = !selecting)
                 if (!allowAutomaticMatch) Text(stringResource(R.string.phone_yadea_match_failed))
                 VehicleForMatching(vehicle, bluetoothGranted, enabled = !selecting) {
-                    bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    requestBluetoothConnect({ bluetoothLauncher.launch(it) }) { bluetoothGranted = hasBluetoothConnect(context) }
                 }
                 val errorText = when (val issue = error) {
                     ScanError.Permission -> stringResource(R.string.phone_dashboard_scan_permission)
@@ -461,7 +461,10 @@ private fun ApConnectionDialog(
                 InstrumentNameFilter(filterNames, enabled = pending == null)
                 if (!allowAutomaticMatch) Text(stringResource(R.string.phone_yadea_match_failed))
                 VehicleForMatching(vehicle, bluetoothGranted, enabled = pending == null) {
-                    bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    requestBluetoothConnect({ bluetoothLauncher.launch(it) }) {
+                        bluetoothGranted = hasBluetoothConnect(context)
+                        bonded = YadeaAp.bondedDevices(context)
+                    }
                 }
                 connectionError?.let {
                     Text(it.localizedStatus(), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
@@ -543,8 +546,14 @@ private fun connectedYadeaVehicle(bluetoothGranted: Boolean): YadeaBleDevice? {
     return vehicle
 }
 
-private fun hasBluetoothConnect(context: android.content.Context): Boolean =
-    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+// Android 11 没有 BLUETOOTH_CONNECT（30 上恒判拒），读取已配对设备只需安装时的 BLUETOOTH。
+private fun hasBluetoothConnect(context: android.content.Context): Boolean = AppPermissions.hasBluetoothConnect(context)
+
+/** 30 上无需申请：直接按已授予刷新，避免申请不存在的权限后立刻被拒、按钮无反应。 */
+private fun requestBluetoothConnect(launch: (String) -> Unit, granted: () -> Unit) {
+    val permission = AppPermissions.bluetoothConnectRequest().firstOrNull()
+    if (permission != null) launch(permission) else granted()
+}
 
 @Composable
 private fun VehicleForMatching(

@@ -54,10 +54,45 @@ class WifiJoiner(
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    /** 当前持有的网络回调（join 时注册，供 onLost 使用）。 */
-    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, captureAp: Boolean) :
-        ConnectivityManager.NetworkCallback(if (captureAp) FLAG_INCLUDE_LOCATION_INFO else 0) {
+    /**
+     * 当前持有的网络回调（join 时注册，供 onLost 使用）。
+     * NetworkCallback(int flags) 是 API 31 构造器：12+ 照旧按 captureAp 传 flags；Android 11 只有无参构造，
+     * 持有定位权限时 capabilities 默认就带 BSSID。两种平台回调都转发到这里的同名方法，
+     * 向 ConnectivityManager 注册/注销一律使用 [platform]。
+     */
+    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, captureAp: Boolean) {
         var observedAp: Pair<Network, CarWifiApMemory.AccessPoint?>? = null
+
+        open fun onAvailable(network: Network) {}
+        open fun onUnavailable() {}
+        open fun onLost(network: Network) {}
+        open fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {}
+        open fun onLinkPropertiesChanged(network: Network, props: LinkProperties) {}
+
+        val platform: ConnectivityManager.NetworkCallback =
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                object : ConnectivityManager.NetworkCallback(
+                    if (captureAp) ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO else 0,
+                ) {
+                    override fun onAvailable(network: Network) = this@SpecifierCallback.onAvailable(network)
+                    override fun onUnavailable() = this@SpecifierCallback.onUnavailable()
+                    override fun onLost(network: Network) = this@SpecifierCallback.onLost(network)
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                        this@SpecifierCallback.onCapabilitiesChanged(network, caps)
+                    override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) =
+                        this@SpecifierCallback.onLinkPropertiesChanged(network, props)
+                }
+            } else {
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) = this@SpecifierCallback.onAvailable(network)
+                    override fun onUnavailable() = this@SpecifierCallback.onUnavailable()
+                    override fun onLost(network: Network) = this@SpecifierCallback.onLost(network)
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                        this@SpecifierCallback.onCapabilitiesChanged(network, caps)
+                    override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) =
+                        this@SpecifierCallback.onLinkPropertiesChanged(network, props)
+                }
+            }
     }
     private val association = WifiRequestAssociation<SpecifierCallback, Network>(initialAttempt)
 
@@ -416,7 +451,7 @@ class WifiJoiner(
                         trace.log("request_submit_start")
                         val androidWait = (budget.deadlineMillis - SystemClock.uptimeMillis()).coerceIn(1, timeoutMs)
                         submitting.set(true)
-                        connectivityManager.requestNetwork(request, cb, androidWait.toInt())
+                        connectivityManager.requestNetwork(request, cb.platform, androidWait.toInt())
                         lastFailureReason = null
                         trace.submitted()
                         if (budget.repeatedFullScan) trace.log("full_scan_retry=1 reason=ap_not_found remaining_ms=$androidWait")
@@ -668,7 +703,7 @@ class WifiJoiner(
 
     private fun cancelPendingRegistration(owner: SpecifierCallback? = association.owner()): Boolean {
         val detached = owner?.let(association::cancelPending) ?: return false
-        detached.trace.release("cancel_pending") { connectivityManager.unregisterNetworkCallback(detached) }
+        detached.trace.release("cancel_pending") { connectivityManager.unregisterNetworkCallback(detached.platform) }
         return true
     }
 
@@ -736,7 +771,7 @@ class WifiJoiner(
             stopSelection()
             callback?.let {
                 it.trace.release(if (keepConnected) "idle" else "replace_or_stop") {
-                    connectivityManager.unregisterNetworkCallback(it)
+                    connectivityManager.unregisterNetworkCallback(it.platform)
                 }
             }
             val previous = boundNetwork.getAndSet(null)

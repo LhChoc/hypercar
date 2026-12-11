@@ -7,7 +7,9 @@ import android.content.AttributionSource
 import android.net.ConnectivityManager
 import android.net.wifi.SupplicantState
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Looper
+import androidx.annotation.RequiresApi
 import io.github.hypercar.net.CarWifiPolicy
 
 /** Shell-attributed managers used by the app-owned, reversible Wi-Fi selection lease. */
@@ -41,6 +43,8 @@ object ShellCarWifi {
             override fun getPackageName() = "com.android.shell"
             override fun getOpPackageName() = "com.android.shell"
             override fun getApplicationContext(): Context = this
+            // API 31 才有 AttributionSource；API 30 框架不会调用此覆盖，沿用上面的 opPackageName。
+            @RequiresApi(Build.VERSION_CODES.S)
             override fun getAttributionSource(): AttributionSource = AttributionSource.Builder(android.os.Process.myUid())
                 .setPackageName("com.android.shell").build()
             override fun createDeviceContext(deviceId: Int): Context = this

@@ -1,6 +1,8 @@
 package io.github.hypercar.spike
 
+import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -18,22 +20,30 @@ internal class ShellCallStateMonitor(
 
     init {
         worker.execute {
-            var stage = "registry_lookup"
-            runCatching {
-                registry = ShellTelephonyRegistry()
-                stage = "registry_death_watch"
-                registry.linkToDeath {
-                    identity.beginTracking()
-                    trace("precise registry=lost")
-                    Log.w("HyperCar", "CALL-AUDIO: precise call state service lost")
-                }
-                stage = "watch_subscriptions"
-                subscriptionsListener = registry.watchSubscriptions(::subscriptionsChanged)
-                trace("precise registry=ready subscription_listener=registered")
-                // Some devices defer the first subscription notification until a SIM update.
-                subscriptionsChanged()
-            }.onFailure { logUnavailable(stage, it) }
+            // 精确通话状态依赖 API 31 的 TelephonyCallback 事件和 listenWithEventList；API 30 上
+            // 原先也在 registry_lookup 失败，这里显式跳过并保留同样的“不可用”诊断。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) startRegistry()
+            else logUnavailable("registry_lookup", UnsupportedOperationException("API ${Build.VERSION.SDK_INT}"))
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun startRegistry() {
+        var stage = "registry_lookup"
+        runCatching {
+            registry = ShellTelephonyRegistry()
+            stage = "registry_death_watch"
+            registry.linkToDeath {
+                identity.beginTracking()
+                trace("precise registry=lost")
+                Log.w("HyperCar", "CALL-AUDIO: precise call state service lost")
+            }
+            stage = "watch_subscriptions"
+            subscriptionsListener = registry.watchSubscriptions(::subscriptionsChanged)
+            trace("precise registry=ready subscription_listener=registered")
+            // Some devices defer the first subscription notification until a SIM update.
+            subscriptionsChanged()
+        }.onFailure { logUnavailable(stage, it) }
     }
 
     private fun subscriptionsChanged() {
