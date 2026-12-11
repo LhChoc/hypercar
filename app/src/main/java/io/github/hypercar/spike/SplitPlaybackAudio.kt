@@ -30,18 +30,34 @@ internal class SplitPlaybackAudio {
         return try {
             val (mediaRule, navigationRule) = playbackUidRules(navigationUid)
             val policy = PolicyInputFactory(context)
-            val mediaInput = policy.open(mediaRule)
+            // 12+：与原逻辑相同，两条轨各打开、开始一次。Android 11：创建和开始都要求 uid 在前台，
+            // 失败时在 shell 前台窗口内整体重试；每次失败都先释放本次打开的两条策略轨。
+            val (mediaInput, nav) = Api30ShellAudio.createAndStart {
+                val mediaLane = policy.open(mediaRule)
+                val navLane = try { policy.open(navigationRule) } catch (error: Exception) {
+                    mediaLane.close()
+                    throw error
+                }
+                try {
+                    listOf(mediaLane.record, navLane.record).forEach { record ->
+                        record.startRecording()
+                        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
+                    }
+                    mediaLane to navLane
+                } catch (error: Exception) {
+                    navLane.close()
+                    mediaLane.close()
+                    throw error
+                }
+            }
             val media = PlaybackMediaRecorder(mediaInput, policy.audio, replacesPolicy = true) {
                 // Re-opening the old sink leaves the same remote output and its lost patch.
                 policy.open(mediaRule)
             }
             current.media = media
             cleanup.own { media.close() }
-            val nav = policy.open(navigationRule)
             cleanup.own { nav.close() }
             val records = listOf(mediaInput.record, nav.record)
-            // 12+ 与原逻辑相同（逐个 startRecording 一次）；Android 11 失败时借 shell 前台窗口重试。
-            Api30ShellAudio.startRecording(records)?.let { error("policy sink $it") }
             val pipes = records.map {
                 ParcelFileDescriptor.createPipe().also { pipe -> pipe.forEach { fd -> cleanup.own { fd.close() } } }
             }

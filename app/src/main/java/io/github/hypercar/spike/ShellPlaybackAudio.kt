@@ -139,10 +139,20 @@ class ShellPlaybackAudio {
                 }
                 return Api30ShellAudio.withShellOpPackage(context) { builder.build() }
             }
-            val record = createRecord()
+            // 12+：与原逻辑相同，创建、校验、开始各一次。Android 11：失败时在 shell 前台窗口内整体重试。
+            val record = Api30ShellAudio.createAndStart {
+                val candidate = createRecord()
+                try {
+                    check(candidate.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
+                    candidate.startRecording()
+                    check(candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "not recording" }
+                    candidate
+                } catch (error: Exception) {
+                    runCatching { candidate.release() }
+                    throw error
+                }
+            }
             recorder = record
-            check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
-            Api30ShellAudio.startRecording(listOf(record))?.let { error(it) }
             val captureVolume = CaptureVolume(context)
             volume = captureVolume
             val routeStatus = if (Api30ShellAudio.active) captureVolume.preferCaptureRouteNow() else ""
