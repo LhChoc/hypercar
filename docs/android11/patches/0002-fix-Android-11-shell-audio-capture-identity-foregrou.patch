@@ -1,0 +1,367 @@
+From 491fa80ced3e537e76f6f8cf695904c206a7c9bc Mon Sep 17 00:00:00 2001
+From: android11-port <android11-port@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:32:26 +0800
+Subject: [PATCH 2/4] fix: Android 11 shell audio capture identity, foreground
+ start and route fallback
+
+---
+ .../github/hypercar/carui/CarAudioCapture.kt  |   5 +-
+ .../github/hypercar/spike/Api30ShellAudio.kt  | 110 ++++++++++++++++++
+ .../hypercar/spike/PlaybackRouteLease.kt      |  52 +++++++--
+ .../hypercar/spike/ShellPlaybackAudio.kt      |  33 ++++--
+ .../hypercar/spike/SplitPlaybackAudio.kt      |  15 ++-
+ 5 files changed, 190 insertions(+), 25 deletions(-)
+ create mode 100644 app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt
+
+diff --git a/app/src/main/java/io/github/hypercar/carui/CarAudioCapture.kt b/app/src/main/java/io/github/hypercar/carui/CarAudioCapture.kt
+index 56a6d9f..28944ff 100644
+--- a/app/src/main/java/io/github/hypercar/carui/CarAudioCapture.kt
++++ b/app/src/main/java/io/github/hypercar/carui/CarAudioCapture.kt
+@@ -103,9 +103,12 @@ object CarAudioCapture {
+         if (inputs != null && inputs.size == 2) split = true
+         else {
+             inputs?.forEach { runCatching { it.close() } }
++            // stopAudioCapture 会清掉分轨状态，先读出失败原因再停。
++            val splitStatus = if (uid != null) runCatching { SpikeShell.audioCaptureStatus() }.getOrNull() else null
+             // No partial UID policy may coexist with the legacy all-playback sink.
+             runCatching { SpikeShell.stopAudioCapture() }
+-            if (preferSplit) HyperCarRepo.log("CARUI-AUDIO: split unavailable; fallback to one system mix, no separate navigation capture")
++            if (preferSplit) HyperCarRepo.log("CARUI-AUDIO: split unavailable; fallback to one system mix, no separate navigation capture" +
++                (splitStatus?.let { " ($it)" } ?: if (uid == null) " (map uid absent)" else ""))
+             val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, -1) }.getOrNull()
+             timed = capture != null
+             inputs = capture ?: runCatching { SpikeShell.startAudioCapture(owner) }.getOrNull()?.let { arrayOf(it) }
+diff --git a/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt b/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt
+new file mode 100644
+index 0000000..b14c0d3
+--- /dev/null
++++ b/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt
+@@ -0,0 +1,110 @@
++package io.github.hypercar.spike
++
++import android.app.Application
++import android.app.Instrumentation
++import android.content.Context
++import android.media.AudioRecord
++import android.os.Build
++import android.os.SystemClock
++import android.util.Log
++import java.util.concurrent.TimeUnit
++
++/**
++ * Android 11（API 30）上 shell UserService 建录音的两处兼容。12+ 全部直通，不改变原有行为。
++ *
++ * 1. **录音身份**：API 30 没有 `AudioRecord.Builder.setContext`，`AudioRecord` 构造器（含
++ *    `AudioPolicy.createAudioRecordSink`）用 `ActivityThread.currentOpPackageName()` 作为
++ *    AppOps 包名，也就是 `mInitialApplication.getOpPackageName()`。Shizuku UserService 跑在
++ *    `ActivityThread.systemMain()` 之后，这里是 `android`，与 uid 2000 不符，
++ *    `startOp(RECORD_AUDIO)` 被拒，`startRecording()` 后状态停在 STOPPED（日志 "not recording"）。
++ *    建录音期间临时把 `mInitialApplication` 换成 opPackageName=com.android.shell 的 Application。
++ *
++ * 2. **前台能力**：Android 11 对 RECORD_AUDIO 校验 uid 的「使用期间」前台能力；shell 的
++ *    app_process 不在 AMS 进程表里，始终算后台。启动失败时短暂拉起 shell 自己的
++ *    HeapDumpActivity 让 uid 2000 进入前台，开始录音后立即 force-stop com.android.shell
++ *    （只结束 shell 包里由 AMS 管理的进程，Shizuku 服务进程不受影响）。与 scrcpy 在 Android 11
++ *    上的做法一致；要求手机已解锁亮屏，期间手机屏幕会短暂闪一下。
++ */
++internal object Api30ShellAudio {
++    private const val TAG = "HyperCar"
++    private val identityLock = Any()
++    @Volatile private var shellApplication: Application? = null
++
++    val active: Boolean get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
++
++    /** 最近一次借前台窗口启动录音的说明，拼进采集状态供 App 侧诊断日志读取；直接成功时为空。 */
++    @Volatile var lastStartDetail: String = ""
++        private set
++
++    /** 在 com.android.shell 的 AppOps 身份下创建 AudioRecord；12+ 直接执行。 */
++    fun <T> withShellOpPackage(context: Context, create: () -> T): T {
++        if (!active) return create()
++        synchronized(identityLock) {
++            val swap = runCatching {
++                val activityThread = Class.forName("android.app.ActivityThread")
++                val thread = activityThread.getMethod("currentActivityThread").invoke(null)
++                    ?: error("no current ActivityThread")
++                val field = activityThread.getDeclaredField("mInitialApplication").apply { isAccessible = true }
++                val app = shellApplication
++                    ?: Instrumentation.newApplication(Application::class.java, PlaybackAudioContext(context))
++                        .also { shellApplication = it }
++                val previous = field.get(thread)
++                field.set(thread, app)
++                Triple(thread, field, previous)
++            }.onFailure {
++                Log.w(TAG, "CARUI-AUDIO: api30 shell op package unavailable: ${it.javaClass.simpleName}: ${it.message}")
++            }.getOrNull()
++            try {
++                return create()
++            } finally {
++                swap?.let { (thread, field, previous) -> runCatching { field.set(thread, previous) } }
++            }
++        }
++    }
++
++    /**
++     * 让所有 [records] 进入录音状态。返回 null 表示成功，否则返回失败说明。
++     * 12+ 只调用一次 startRecording，与原逻辑相同。
++     */
++    fun startRecording(records: List<AudioRecord>): String? {
++        if (startAll(records)) {
++            lastStartDetail = ""
++            return null
++        }
++        if (!active) return "not recording"
++        val launch = shell("am", "start", "-n", "com.android.shell/.HeapDumpActivity")
++        var started = 0
++        try {
++            for (attempt in 1..15) {
++                SystemClock.sleep(100)
++                if (startAll(records)) {
++                    started = attempt
++                    break
++                }
++            }
++        } finally {
++            val stop = shell("am", "force-stop", "com.android.shell")
++            lastStartDetail = "api30 shell foreground start=${if (started > 0) "ok attempt=$started" else "failed"}; $launch; $stop"
++            Log.i(TAG, "CARUI-AUDIO: $lastStartDetail")
++        }
++        if (started > 0) return null
++        return "not recording (api30: RECORD_AUDIO app-op still denied after shell foreground window; $launch; " +
++            "phone must be unlocked with screen on)"
++    }
++
++    private fun startAll(records: List<AudioRecord>): Boolean = records.all { record ->
++        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) runCatching { record.startRecording() }
++        record.recordingState == AudioRecord.RECORDSTATE_RECORDING
++    }
++
++    private fun shell(vararg command: String): String = runCatching {
++        val process = ProcessBuilder(*command).redirectErrorStream(true).start()
++        val finished = process.waitFor(5, TimeUnit.SECONDS)
++        if (!finished) {
++            process.destroy()
++            return@runCatching "${command.joinToString(" ")} timeout"
++        }
++        val output = process.inputStream.bufferedReader().readText().trim().replace('\n', ' ').take(160)
++        "${command.joinToString(" ")} exit=${process.exitValue()}${if (output.isEmpty()) "" else " $output"}"
++    }.getOrElse { "${command.joinToString(" ")} failed: ${it.message}" }
++}
+diff --git a/app/src/main/java/io/github/hypercar/spike/PlaybackRouteLease.kt b/app/src/main/java/io/github/hypercar/spike/PlaybackRouteLease.kt
+index 75e3777..942c196 100644
+--- a/app/src/main/java/io/github/hypercar/spike/PlaybackRouteLease.kt
++++ b/app/src/main/java/io/github/hypercar/spike/PlaybackRouteLease.kt
+@@ -2,19 +2,33 @@ package io.github.hypercar.spike
+ 
+ import android.media.AudioAttributes
+ import android.media.AudioManager
++import java.lang.reflect.Method
+ 
+ /** Shell-only media routing. Restore the previous preference only while we still own it. */
+ internal class PlaybackRouteLease(private val audio: AudioManager) {
+     private val strategyClass = Class.forName("android.media.audiopolicy.AudioProductStrategy")
+     private val deviceClass = Class.forName("android.media.AudioDeviceAttributes")
+-    private val get = AudioManager::class.java.getMethod("getPreferredDevicesForStrategy", strategyClass)
+-    private val set = AudioManager::class.java.getMethod("setPreferredDevicesForStrategy", strategyClass, List::class.java)
++    // 复数版 get/setPreferredDevicesForStrategy 是 API 31 才有的；Android 11 只有单数版
++    // get/setPreferredDeviceForStrategy（同为 MODIFY_AUDIO_ROUTING 系统接口，shell 持有）。
++    private val pluralGet = method("getPreferredDevicesForStrategy", strategyClass)
++    private val pluralSet = method("setPreferredDevicesForStrategy", strategyClass, List::class.java)
++    private val singleGet = if (pluralGet == null) method("getPreferredDeviceForStrategy", strategyClass) else null
++    private val singleSet = if (pluralSet == null) method("setPreferredDeviceForStrategy", strategyClass, deviceClass) else null
+     private val remove = AudioManager::class.java.getMethod("removePreferredDeviceForStrategy", strategyClass)
+     private var strategy: Any? = null
+     private var previous = emptyList<Any>()
+     private var installed = emptyList<Any>()
+     private var attempted = false
+ 
++    init {
++        check((pluralGet != null || singleGet != null) && (pluralSet != null || singleSet != null)) {
++            "no preferred-device-for-strategy API"
++        }
++    }
++
++    private fun method(name: String, vararg types: Class<*>): Method? =
++        try { AudioManager::class.java.getMethod(name, *types) } catch (_: NoSuchMethodException) { null }
++
+     fun acquire(): String {
+         if (attempted) return "media route recovery already attempted"
+         attempted = true
+@@ -23,26 +37,44 @@ internal class PlaybackRouteLease(private val audio: AudioManager) {
+         val supports = strategyClass.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
+         val selected = strategies.filterNotNull().firstOrNull { supports.invoke(it, media) == true }
+             ?: return "media route recovery: no media strategy"
+-        // AudioDeviceAttributes' internal-device constructor: REMOTE_SUBMIX, legacy address 0.
+-        val target = deviceClass.getConstructor(Int::class.javaPrimitiveType, String::class.java)
+-            .newInstance(0x8000, "0")
++        val target = remoteSubmix()
+         previous = read(selected)
+         installed = listOf(target)
+         strategy = selected // retain rollback information even if the setter throws after mutation
+-        val accepted = set.invoke(audio, selected, installed) == true
+-        return "media route recovery remote_submix accepted=$accepted previous=$previous"
++        val accepted = write(selected, installed)
++        val api = if (pluralSet != null) "plural" else "single(api30)"
++        return "media route recovery remote_submix accepted=$accepted api=$api previous=$previous"
++    }
++
++    /** REMOTE_SUBMIX 输出、legacy 地址 "0"。优先内部设备构造器，缺失时用系统接口构造器。 */
++    private fun remoteSubmix(): Any = try {
++        deviceClass.getConstructor(Int::class.javaPrimitiveType, String::class.java).newInstance(0x8000, "0")
++    } catch (_: NoSuchMethodException) {
++        // AudioDeviceAttributes(ROLE_OUTPUT=2, AudioDeviceInfo.TYPE_REMOTE_SUBMIX=25, "0")
++        deviceClass.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java)
++            .newInstance(2, 25, "0")
+     }
+ 
+     @Suppress("UNCHECKED_CAST")
+-    private fun read(selected: Any): List<Any> =
+-        (get.invoke(audio, selected) as List<Any>).toList()
++    private fun read(selected: Any): List<Any> = if (pluralGet != null) {
++        (pluralGet.invoke(audio, selected) as List<Any>?).orEmpty().toList()
++    } else {
++        listOfNotNull(singleGet!!.invoke(audio, selected))
++    }
++
++    private fun write(selected: Any, devices: List<Any>): Boolean = if (pluralSet != null) {
++        pluralSet.invoke(audio, selected, devices) == true
++    } else {
++        // 单数版只能保存一个首选设备；previous 在 Android 11 上最多一个。
++        singleSet!!.invoke(audio, selected, devices.first()) == true
++    }
+ 
+     fun release(): String {
+         val selected = strategy ?: return "media route unchanged"
+         strategy = null
+         if (read(selected) != installed) return "media route changed externally; preserve current preference"
+         val restored = if (previous.isEmpty()) remove.invoke(audio, selected)
+-            else set.invoke(audio, selected, previous)
++            else write(selected, previous)
+         return "media route restored=$restored"
+     }
+ }
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt b/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
+index 9826e6a..dbfa9e3 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
+@@ -72,6 +72,20 @@ class ShellPlaybackAudio {
+             return "route=0x${mask.toString(16)} active=$active muted=${audio.isStreamMute(AudioManager.STREAM_MUSIC)} volume=${audio.getStreamVolume(AudioManager.STREAM_MUSIC)}/${audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)} silent=$silent $recovery"
+         }
+ 
++        /**
++         * Android 11：开始采集后媒体若仍不在 REMOTE_SUBMIX，立刻装上首选设备（单数版接口），
++         * 不等 5 秒静音检测，避免开头几秒声音留在手机扬声器。12+ 不调用。
++         */
++        @Synchronized fun preferCaptureRouteNow(): String {
++            if (released || routeAttempted || isCaptureRoute()) return ""
++            routeAttempted = true
++            return runCatching {
++                val lease = PlaybackRouteLease(audio)
++                routeLease = lease
++                lease.acquire()
++            }.getOrElse { "media route recovery failed: ${it.cause?.message ?: it.message}" }
++        }
++
+         @Synchronized fun acquire(): String {
+             if (released) return "capture released"
+             repeat(50) {
+@@ -116,22 +130,23 @@ class ShellPlaybackAudio {
+             fun createRecord(): AudioRecord {
+                 val builder = AudioRecord.Builder().setAudioSource(8).setAudioFormat(format)
+                     .setBufferSizeInBytes(38400)
+-                // AudioRecord.Builder.setContext 是 API 31；API 30 没有该方法，反射会抛
+-                // NoSuchMethodException 让整个采集失败。30 上由框架按进程默认身份建录音。
++                // AudioRecord.Builder.setContext 是 API 31；API 30 没有该方法，改为在建录音期间
++                // 临时提供 com.android.shell 的 AppOps 身份（见 Api30ShellAudio）。
+                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                     AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
+                         .invoke(builder, PlaybackAudioContext(context))
++                    return builder.build()
+                 }
+-                return builder.build()
++                return Api30ShellAudio.withShellOpPackage(context) { builder.build() }
+             }
+             val record = createRecord()
+             recorder = record
+             check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
+-            record.startRecording()
+-            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "not recording" }
++            Api30ShellAudio.startRecording(listOf(record))?.let { error(it) }
+             val captureVolume = CaptureVolume(context)
+             volume = captureVolume
+-            val volumeStatus = captureVolume.acquire()
++            val routeStatus = if (Api30ShellAudio.active) captureVolume.preferCaptureRouteNow() else ""
++            val volumeStatus = captureVolume.acquire().let { if (routeStatus.isEmpty()) it else "$it; $routeStatus" }
+             android.util.Log.i("HyperCar", "CARUI-AUDIO: $volumeStatus")
+             val descriptors = ParcelFileDescriptor.createPipe()
+             pipe = descriptors
+@@ -142,7 +157,7 @@ class ShellPlaybackAudio {
+             val current = Session(mediaRecorder, descriptors[1], owner, death, captureVolume)
+             owner.linkToDeath(death, 0)
+             session = current
+-            status = "capturing 48000Hz stereo PCM16; $volumeStatus"
++            status = "capturing 48000Hz stereo PCM16; $volumeStatus${api30Detail()}"
+             Thread({
+                 try {
+                     ParcelFileDescriptor.AutoCloseOutputStream(current.output).use { out ->
+@@ -165,7 +180,7 @@ class ShellPlaybackAudio {
+                             if (now - lastInspect >= 5_000) {
+                                 val detail = runCatching { current.volume.inspect(!nonzero) }
+                                     .getOrElse { "route inspection failed: ${it.cause?.message ?: it.message}" }
+-                                status = "capturing 48000Hz stereo PCM16; $detail"
++                                status = "capturing 48000Hz stereo PCM16; $detail${api30Detail()}"
+                                 android.util.Log.i("HyperCar", "CARUI-AUDIO: $detail")
+                                 lastInspect = now
+                                 nonzero = false
+@@ -189,6 +204,8 @@ class ShellPlaybackAudio {
+         }
+     }
+ 
++    private fun api30Detail(): String = Api30ShellAudio.lastStartDetail.let { if (it.isEmpty()) "" else "; $it" }
++
+     @Synchronized
+     fun hasActiveCapture(): Boolean = session != null
+ 
+diff --git a/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt b/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt
+index d4643dd..001185c 100644
+--- a/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt
+@@ -40,10 +40,8 @@ internal class SplitPlaybackAudio {
+             val nav = policy.open(navigationRule)
+             cleanup.own { nav.close() }
+             val records = listOf(mediaInput.record, nav.record)
+-            records.forEach { record ->
+-                record.startRecording()
+-                check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
+-            }
++            // 12+ 与原逻辑相同（逐个 startRecording 一次）；Android 11 失败时借 shell 前台窗口重试。
++            Api30ShellAudio.startRecording(records)?.let { error("policy sink $it") }
+             val pipes = records.map {
+                 ParcelFileDescriptor.createPipe().also { pipe -> pipe.forEach { fd -> cleanup.own { fd.close() } } }
+             }
+@@ -52,7 +50,8 @@ internal class SplitPlaybackAudio {
+             owner.linkToDeath(death, 0)
+             check(owner.isBinderAlive && current.live.get()) { "capture owner no longer alive" }
+             session = current
+-            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK"
++            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK" +
++                Api30ShellAudio.lastStartDetail.let { if (it.isEmpty()) "" else "; $it" }
+             records.forEachIndexed { lane, record ->
+                 Thread({ read(current, lane, record, pipes[lane][1], timedMedia && lane == 0) },
+                     if (lane == 0) "hypercar-media-policy" else "hypercar-nav-policy")
+@@ -110,7 +109,11 @@ internal class SplitPlaybackAudio {
+                     val recordBuilder = AudioRecord.Builder()
+                     AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(recordBuilder, shell)
+                     contextualSink.invoke(policy, mix, recordBuilder)
+-                } else policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
++                } else Api30ShellAudio.withShellOpPackage(shell) {
++                    // Android 11 的 createAudioRecordSink(mix) 内部走 AudioRecord 构造器，AppOps 包名取
++                    // ActivityThread.currentOpPackageName()；12+ 时 withShellOpPackage 直通。
++                    policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
++                }
+                 val record = sink as? AudioRecord ?: error("policy sink unavailable")
+                 cleanup.own { record.release() }
+                 cleanup.own { record.stop() }
+-- 
+2.36.0.windows.1
+

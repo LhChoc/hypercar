@@ -1,0 +1,769 @@
+From fecc08770d9b10e3efdbc0537f6ece8eec341ee6 Mon Sep 17 00:00:00 2001
+From: android11-port <android11-port@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:34:51 +0800
+Subject: [PATCH 4/4] =?UTF-8?q?feat:=20Android=2011=20=E6=8A=95=E5=B1=8F?=
+ =?UTF-8?q?=E4=BA=AE=E5=B1=8F=E7=BA=AF=E9=BB=91=E9=81=AE=E7=BD=A9=E4=B8=8E?=
+ =?UTF-8?q?=E8=A7=86=E9=A2=91=E7=A0=81=E7=8E=87=E4=B8=8A=E9=99=90?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 自绘投屏期间持亮屏锁，采音启动后自动进入纯黑遮罩（双击退出），避免 Android 11 锁屏盖住地图虚拟屏
+- 设置页新增遮罩开关与立即遮罩，通知栏新增纯黑遮罩入口
+- 新增视频码率上限档位（自动/6/5/4/3 Mbps），首页与地图编码器一致；30 fps 建议提示
+---
+ app/src/main/AndroidManifest.xml              |  10 +
+ .../hypercar/autowake/HyperCarService.kt      |  12 +
+ .../io/github/hypercar/carui/CarUiCaster.kt   |  20 +-
+ .../io/github/hypercar/carui/MapController.kt |   3 +-
+ .../hypercar/carui/PhoneBlackoutActivity.kt   | 133 +++++++++++
+ .../hypercar/carui/ProjectionKeepAwake.kt     | 207 ++++++++++++++++++
+ .../github/hypercar/settings/SettingsStore.kt |  21 +-
+ .../hypercar/settings/VideoEncodingPlan.kt    |   7 +
+ .../hypercar/ui/screens/SettingsScreen.kt     |  46 ++++
+ .../res/values-b+zh+Hans/phone_strings.xml    |   9 +
+ app/src/main/res/values/phone_strings.xml     |   9 +
+ app/src/main/res/values/themes.xml            |   9 +
+ .../settings/VideoEncodingPlanTest.kt         |  13 ++
+ 13 files changed, 493 insertions(+), 6 deletions(-)
+ create mode 100644 app/src/main/java/io/github/hypercar/carui/PhoneBlackoutActivity.kt
+ create mode 100644 app/src/main/java/io/github/hypercar/carui/ProjectionKeepAwake.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index db2650c..4814562 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -157,6 +157,16 @@
+             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
+             android:theme="@style/Theme.HyperCar" />
+ 
++        <!-- 投屏时的手机纯黑遮罩（见 carui/ProjectionKeepAwake）：仅本应用启动，独立任务、不进最近任务。 -->
++        <activity
++            android:name=".carui.PhoneBlackoutActivity"
++            android:exported="false"
++            android:excludeFromRecents="true"
++            android:launchMode="singleTask"
++            android:taskAffinity="io.github.hypercar.blackout"
++            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection|density"
++            android:theme="@style/Theme.HyperCar.Blackout" />
++
+         <!-- P1：音乐卡片的数据源。需要用户在系统设置里授予「通知使用权」。 -->
+         <service
+             android:name=".iap2.Iap2InCallService"
+diff --git a/app/src/main/java/io/github/hypercar/autowake/HyperCarService.kt b/app/src/main/java/io/github/hypercar/autowake/HyperCarService.kt
+index 5d29b17..f1bee6c 100644
+--- a/app/src/main/java/io/github/hypercar/autowake/HyperCarService.kt
++++ b/app/src/main/java/io/github/hypercar/autowake/HyperCarService.kt
+@@ -349,7 +349,19 @@ class HyperCarService : Service() {
+             open,
+             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+         )
++        // 自绘投屏的纯黑遮罩手动入口：后台自动打开被系统拦下时，从通知点开总是允许的。
++        val blackout = if (!starting && io.github.hypercar.settings.SettingsStore.projectionKeepAwake &&
++            io.github.hypercar.settings.SettingsStore.carSource == "car_ui") {
++            android.app.PendingIntent.getActivity(
++                this,
++                2,
++                Intent(this, io.github.hypercar.carui.PhoneBlackoutActivity::class.java)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
++                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
++            )
++        } else null
+         return NotificationCompat.Builder(this, HyperCarApp.CHANNEL_LINK)
++            .apply { if (blackout != null) addAction(0, getString(R.string.phone_blackout_notification_action), blackout) }
+             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+             .setContentTitle(getString(R.string.notification_link_title))
+             .setContentText(when {
+diff --git a/app/src/main/java/io/github/hypercar/carui/CarUiCaster.kt b/app/src/main/java/io/github/hypercar/carui/CarUiCaster.kt
+index 5f34ed6..f3a4ffe 100644
+--- a/app/src/main/java/io/github/hypercar/carui/CarUiCaster.kt
++++ b/app/src/main/java/io/github/hypercar/carui/CarUiCaster.kt
+@@ -54,6 +54,9 @@ object CarUiCaster {
+     private var height = 720
+     @Volatile var plan = io.github.hypercar.settings.VideoEncodingPlan.fit(2560, 744)
+         private set
++    /** 当前首页编码器采用的码率上限（kbps，0=自动）；地图编码器沿用它，保证两路一致。 */
++    @Volatile var bitrateCapKbps = 0
++        private set
+     val DPI: Int get() = plan.densityDpi
+ 
+     private val main = Handler(Looper.getMainLooper())
+@@ -517,9 +520,11 @@ object CarUiCaster {
+         val configuredFps = SettingsStore.videoFps
+         val requested = SettingsStore.encodingPlan
+         val limited = SettingsStore.receiverMaxFps != null
++        // 码率上限改动同帧率一样：在下一次 startLocked（重连/引擎重绑）时走同一条重建路径。
++        val bitrateCap = SettingsStore.videoBitrateKbps
+         if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
+-                caster?.receiverRateLimited != limited)) {
+-            HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps}")
++                caster?.receiverRateLimited != limited || bitrateCapKbps != bitrateCap)) {
++            HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps} bitrate_cap_kbps=$bitrateCap")
+             // The encoder changes, but playback capture and its mix fallback still belong to this session.
+             stopLocked(keepAudio = true)
+         }
+@@ -538,6 +543,7 @@ object CarUiCaster {
+                 }
+             }
+             if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
++            if (independentFrameSink == null) ProjectionKeepAwake.projectionStarted(context)
+             scope.launch {
+                 kotlinx.coroutines.delay(900)
+                 MapController.refreshVideoSize(home, engineToken, current)
+@@ -550,7 +556,7 @@ object CarUiCaster {
+         for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
+             if (!current()) return "会话已停止，取消编码启动"
+             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
+-                bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
++                bitrate = candidate.cappedBitrate(bitrateCap), tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
+                 independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
+                 encoderMode = mode, engineToken = engineToken)
+             try {
+@@ -564,6 +570,7 @@ object CarUiCaster {
+             caster = next
+             realtimeGuaranteed = support == HardwareVideoSupport.GUARANTEED
+             plan = candidate
++            bitrateCapKbps = bitrateCap
+             width = candidate.width
+             height = candidate.height
+             break
+@@ -571,7 +578,7 @@ object CarUiCaster {
+         val c = caster ?: throw EncoderFallbackExhausted(lastError)
+         val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
+         c.traceFirstFrame(trace)
+-        HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
++        HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} bitrate_kbps=${plan.cappedBitrate(bitrateCapKbps) / 1000} bitrate_cap_kbps=$bitrateCapKbps dpi=$DPI $encoder")
+         val surface = c.encoderSurface ?: run {
+             c.stop()
+             caster = null
+@@ -620,6 +627,9 @@ object CarUiCaster {
+         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
+         running = true
+         if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
++        // 必须在采音启动返回之后：Android 11 采音要临时拉起 shell 的 HeapDumpActivity 取得前台身份，
++        // 遮罩不能抢在这一步之前出现。
++        if (independentFrameSink == null) ProjectionKeepAwake.projectionStarted(context)
+         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
+         scope.launch {
+             kotlinx.coroutines.delay(900)
+@@ -886,6 +896,8 @@ object CarUiCaster {
+ 
+         release("wake lock") { cpuLock?.takeIf { it.isHeld }?.release() }
+         cpuLock = null
++        // 恢复/重建编码器也会走到这里；ProjectionKeepAwake 内部有宽限期，重新启动则不打断遮罩。
++        release("keep awake") { ProjectionKeepAwake.projectionStopped() }
+         HyperCarRepo.log("CARUI: 投屏已停止（地图任务与导航保留，首页显示/编码器已释放）")
+     }
+ 
+diff --git a/app/src/main/java/io/github/hypercar/carui/MapController.kt b/app/src/main/java/io/github/hypercar/carui/MapController.kt
+index a9ea54c..859d6c1 100644
+--- a/app/src/main/java/io/github/hypercar/carui/MapController.kt
++++ b/app/src/main/java/io/github/hypercar/carui/MapController.kt
+@@ -282,7 +282,8 @@ object MapController {
+         val provider = MapApps.selected(ctx) ?: return ctx.getString(R.string.car_map_install)
+ 
+         val plan = CarUiCaster.plan
+-        val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
++        // 码率上限沿用首页编码器建立时的取值（0=自动），两路编码器保持一致。
++        val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.cappedBitrate(CarUiCaster.bitrateCapKbps), tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+             independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
+             encoderMode = home.encoderMode, engineToken = home.videoEngineToken)
+         mapCaster = c
+diff --git a/app/src/main/java/io/github/hypercar/carui/PhoneBlackoutActivity.kt b/app/src/main/java/io/github/hypercar/carui/PhoneBlackoutActivity.kt
+new file mode 100644
+index 0000000..c7f747a
+--- /dev/null
++++ b/app/src/main/java/io/github/hypercar/carui/PhoneBlackoutActivity.kt
+@@ -0,0 +1,133 @@
++package io.github.hypercar.carui
++
++import android.app.Activity
++import android.graphics.Color
++import android.os.Bundle
++import android.os.Handler
++import android.os.Looper
++import android.util.TypedValue
++import android.view.GestureDetector
++import android.view.Gravity
++import android.view.MotionEvent
++import android.view.WindowManager
++import android.widget.FrameLayout
++import android.widget.TextView
++import androidx.core.view.WindowCompat
++import androidx.core.view.WindowInsetsCompat
++import androidx.core.view.WindowInsetsControllerCompat
++import io.github.hypercar.R
++import io.github.hypercar.session.HyperCarRepo
++
++/**
++ * 投屏时的手机纯黑遮罩（AMOLED 近似息屏）。见 [ProjectionKeepAwake]。
++ *
++ * - 全屏 #000000、系统栏隐藏、窗口亮度 0.01、保持亮屏：手机不会因超时熄屏锁屏，车机地图持续渲染。
++ * - 防误触：只有双击才退出；单击和返回键只短暂显示提示。
++ * - 不在 onPause/onStop 中退出：Android 11 采音恢复时 shell 的 HeapDumpActivity 会短暂盖在上面，
++ *   shell 被 force-stop 后遮罩应回到前台。
++ */
++class PhoneBlackoutActivity : Activity() {
++    private val main = Handler(Looper.getMainLooper())
++    private lateinit var hint: TextView
++    private val hideHint = Runnable { hint.animate().alpha(0f).setDuration(600).start() }
++    private var exitReason = "user_left"
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        window.attributes = window.attributes.apply {
++            screenBrightness = MIN_BRIGHTNESS
++            @Suppress("DEPRECATION")
++            buttonBrightness = 0f
++            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
++        }
++        window.decorView.setBackgroundColor(Color.BLACK)
++        WindowCompat.setDecorFitsSystemWindows(window, false)
++
++        hint = TextView(this).apply {
++            text = getString(R.string.phone_blackout_exit_hint)
++            setTextColor(HINT_COLOR)
++            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
++            gravity = Gravity.CENTER
++        }
++        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
++            override fun onDown(e: MotionEvent): Boolean = true
++            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
++                showHint()
++                return true
++            }
++            override fun onDoubleTap(e: MotionEvent): Boolean {
++                finishBlackout("double_tap")
++                return true
++            }
++        })
++        val root = FrameLayout(this).apply {
++            setBackgroundColor(Color.BLACK)
++            addView(hint, FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
++            setOnTouchListener { view, event ->
++                val handled = gestures.onTouchEvent(event)
++                if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
++                handled
++            }
++        }
++        setContentView(root)
++        ProjectionKeepAwake.attach(this)
++        showHint()
++        HyperCarRepo.log("KEEP-AWAKE: 遮罩已显示 brightness=$MIN_BRIGHTNESS")
++    }
++
++    override fun onResume() {
++        super.onResume()
++        ProjectionKeepAwake.attach(this)
++        hideSystemBars()
++    }
++
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (hasFocus) hideSystemBars()
++    }
++
++    @Deprecated("Deprecated in Java")
++    override fun onBackPressed() {
++        // 防误触：返回键不退出，只提示双击退出。
++        showHint()
++    }
++
++    override fun onDestroy() {
++        main.removeCallbacks(hideHint)
++        ProjectionKeepAwake.detach(this)
++        HyperCarRepo.log("KEEP-AWAKE: 遮罩已退出 reason=$exitReason")
++        super.onDestroy()
++    }
++
++    internal fun finishBlackout(reason: String) {
++        exitReason = reason
++        finish()
++        @Suppress("DEPRECATION")
++        overridePendingTransition(0, 0)
++    }
++
++    private fun showHint() {
++        main.removeCallbacks(hideHint)
++        hint.animate().cancel()
++        hint.alpha = 1f
++        // 每次出现换一个竖直位置，长期使用也不会在同一处留下残影。
++        hint.translationY = ((System.nanoTime() / 1_000_000L) % 9 - 4) * 24f
++        main.postDelayed(hideHint, HINT_VISIBLE_MS)
++    }
++
++    private fun hideSystemBars() {
++        WindowCompat.getInsetsController(window, window.decorView).apply {
++            hide(WindowInsetsCompat.Type.systemBars())
++            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++        }
++    }
++
++    private companion object {
++        /** 0 会被部分 ROM 解释为「关闭背光」或「跟随系统」，0.01 是安全的最低亮度。 */
++        const val MIN_BRIGHTNESS = 0.01f
++        const val HINT_VISIBLE_MS = 3_000L
++        val HINT_COLOR = Color.rgb(0x3A, 0x3A, 0x3A)
++    }
++}
+diff --git a/app/src/main/java/io/github/hypercar/carui/ProjectionKeepAwake.kt b/app/src/main/java/io/github/hypercar/carui/ProjectionKeepAwake.kt
+new file mode 100644
+index 0000000..0c3d291
+--- /dev/null
++++ b/app/src/main/java/io/github/hypercar/carui/ProjectionKeepAwake.kt
+@@ -0,0 +1,207 @@
++package io.github.hypercar.carui
++
++import android.app.ActivityOptions
++import android.app.KeyguardManager
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.os.Handler
++import android.os.Looper
++import android.os.PowerManager
++import android.provider.Settings
++import android.view.Display
++import androidx.core.content.ContextCompat
++import io.github.hypercar.session.HyperCarRepo
++import io.github.hypercar.settings.SettingsStore
++import java.lang.ref.WeakReference
++
++/**
++ * 自绘投屏期间的「亮屏保活 + 纯黑遮罩」。
++ *
++ * 为什么需要：Android 11 上地图虚拟屏只能是公开的非信任屏（ADD_TRUSTED_DISPLAY 被拒，
++ * 没有 12+ 的 ALWAYS_UNLOCKED / 显示组隔离）。手机一锁屏，SystemUI 就在地图屏上放一层
++ * KeyguardPresentation，地图 Activity 也随锁屏不可见；CarUiCaster 检测到 window=KEYGUARD
++ * 后会暂停地图画面和触摸（防止锁屏界面投到车机上），车机地图卡片随之黑掉。
++ * 所以只能让手机根本不进入锁屏：投屏期间持有亮屏锁，并用纯黑全屏遮罩代替息屏，
++ * AMOLED 黑色像素不发光，耗电和烧屏都接近息屏。
++ *
++ * 与 Android 11 采音的关系：Api30ShellAudio 启动采音时会临时拉起 com.android.shell 的
++ * HeapDumpActivity 取得前台身份，结束后 force-stop shell。遮罩只在 CarAudioCapture.start
++ * 返回（采音已启动）之后才自动打开；遮罩被 HeapDumpActivity 临时盖住时也不会自行退出，
++ * shell 被 force-stop 后遮罩回到前台。遮罩本身不启动、不重排任何其它任务。
++ *
++ * 所有状态只在主线程读写。
++ */
++object ProjectionKeepAwake {
++    /** CarUiCaster 的恢复/重建编码器也会经过 stopLocked；宽限期内重新启动不打断遮罩和亮屏锁。 */
++    private const val STOP_GRACE_MS = 8_000L
++    /** 采音返回后稍等再盖遮罩，让 shell force-stop 后的任务切换先完成。 */
++    private const val AUTO_OPEN_DELAY_MS = 1_500L
++    private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
++
++    private val main = Handler(Looper.getMainLooper())
++    private var app: Context? = null
++    private var active = false
++    private var autoOpenedThisSession = false
++    private var screenLock: PowerManager.WakeLock? = null
++    private var unlockReceiver: BroadcastReceiver? = null
++    private var blackout: WeakReference<PhoneBlackoutActivity>? = null
++    private val stopRunnable = Runnable { stopNow() }
++    private val autoOpenRunnable = Runnable { autoOpen() }
++
++    /** 自绘投屏已启动且采音启动调用已返回。可重复调用（复用会话时也会调用）。 */
++    fun projectionStarted(context: Context) {
++        val appContext = context.applicationContext
++        main.post { startOnMain(appContext) }
++    }
++
++    /** 自绘投屏的编码器/首页已释放；宽限期后才真正结束保活。 */
++    fun projectionStopped() {
++        main.post {
++            main.removeCallbacks(stopRunnable)
++            if (active) main.postDelayed(stopRunnable, STOP_GRACE_MS)
++        }
++    }
++
++    /** 设置页切换开关后立即生效。 */
++    fun settingChanged(context: Context) {
++        val appContext = context.applicationContext
++        main.post {
++            app = appContext
++            if (!SettingsStore.projectionKeepAwake) {
++                cancelAutoOpen()
++                releaseScreenLock()
++                finishBlackout("setting_off")
++                log("关闭：释放亮屏锁并退出遮罩")
++            } else if (active) {
++                acquireScreenLock(appContext)
++                log("开启：投屏进行中，已持有亮屏锁")
++            }
++        }
++    }
++
++    /** 手动或自动打开纯黑遮罩。返回是否已发出启动请求。 */
++    fun openBlackout(context: Context, reason: String): Boolean {
++        val appContext = context.applicationContext
++        val intent = Intent(appContext, PhoneBlackoutActivity::class.java)
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
++        // 遮罩必须落在手机主屏，而不是车机首页所在的虚拟屏。
++        val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
++        return runCatching { appContext.startActivity(intent, options) }
++            .onSuccess {
++                log("打开遮罩 reason=$reason overlayPermission=${Settings.canDrawOverlays(appContext)}")
++            }
++            .onFailure { log("打开遮罩失败 reason=$reason ${it.javaClass.simpleName}: ${it.message}") }
++            .isSuccess
++    }
++
++    internal fun attach(activity: PhoneBlackoutActivity) {
++        blackout = WeakReference(activity)
++    }
++
++    internal fun detach(activity: PhoneBlackoutActivity) {
++        if (blackout?.get() === activity) blackout = null
++    }
++
++    private fun startOnMain(context: Context) {
++        app = context
++        main.removeCallbacks(stopRunnable)
++        val first = !active
++        active = true
++        if (!SettingsStore.projectionKeepAwake) {
++            if (first) log("投屏开始；设置未开启，不保持亮屏")
++            return
++        }
++        acquireScreenLock(context)
++        if (!autoOpenedThisSession) {
++            autoOpenedThisSession = true
++            main.removeCallbacks(autoOpenRunnable)
++            main.postDelayed(autoOpenRunnable, AUTO_OPEN_DELAY_MS)
++        }
++    }
++
++    private fun autoOpen() {
++        val context = app ?: return
++        if (!active || !SettingsStore.projectionKeepAwake) return
++        if (blackout?.get()?.isFinishing == false) return
++        val power = context.getSystemService(PowerManager::class.java)
++        val keyguard = context.getSystemService(KeyguardManager::class.java)
++        if (power?.isInteractive != true || keyguard?.isKeyguardLocked == true) {
++            // 会话在锁屏/息屏时建立：亮屏锁防不住已经发生的锁屏，等用户解锁一次后再盖遮罩。
++            waitForUnlock(context)
++            return
++        }
++        openBlackout(context, "auto")
++    }
++
++    private fun waitForUnlock(context: Context) {
++        if (unlockReceiver != null) return
++        val receiver = object : BroadcastReceiver() {
++            override fun onReceive(c: Context, intent: Intent) {
++                cancelUnlockWait()
++                if (active && SettingsStore.projectionKeepAwake) {
++                    main.removeCallbacks(autoOpenRunnable)
++                    main.postDelayed(autoOpenRunnable, AUTO_OPEN_DELAY_MS)
++                }
++            }
++        }
++        val registered = runCatching {
++            ContextCompat.registerReceiver(context, receiver, IntentFilter(Intent.ACTION_USER_PRESENT),
++                ContextCompat.RECEIVER_NOT_EXPORTED)
++        }.isSuccess
++        if (registered) {
++            unlockReceiver = receiver
++            log("手机处于锁屏/息屏，解锁后自动打开遮罩（锁屏期间车机地图会暂停）")
++        }
++    }
++
++    private fun cancelUnlockWait() {
++        val receiver = unlockReceiver ?: return
++        unlockReceiver = null
++        runCatching { app?.unregisterReceiver(receiver) }
++    }
++
++    private fun cancelAutoOpen() {
++        main.removeCallbacks(autoOpenRunnable)
++        cancelUnlockWait()
++    }
++
++    private fun stopNow() {
++        if (!active) return
++        active = false
++        autoOpenedThisSession = false
++        cancelAutoOpen()
++        releaseScreenLock()
++        finishBlackout("projection_stopped")
++        log("投屏结束：释放亮屏锁并退出遮罩")
++    }
++
++    @Suppress("DEPRECATION")
++    private fun acquireScreenLock(context: Context) {
++        val lock = screenLock ?: runCatching {
++            // SCREEN_DIM_WAKE_LOCK 已标记废弃但 Android 11 仍有效：屏幕超时后只变暗、不熄灭、不锁屏。
++            // 遮罩在前台时由 FLAG_KEEP_SCREEN_ON 和最低亮度接管。
++            context.getSystemService(PowerManager::class.java)
++                ?.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "hypercar:projection-keep-awake")
++                ?.apply { setReferenceCounted(false) }
++        }.getOrNull() ?: return
++        screenLock = lock
++        runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
++            .onFailure { log("亮屏锁获取失败 ${it.message}") }
++    }
++
++    private fun releaseScreenLock() {
++        val lock = screenLock ?: return
++        screenLock = null
++        runCatching { if (lock.isHeld) lock.release() }
++    }
++
++    private fun finishBlackout(reason: String) {
++        val activity = blackout?.get() ?: return
++        blackout = null
++        if (!activity.isFinishing) activity.finishBlackout(reason)
++    }
++
++    private fun log(message: String) = HyperCarRepo.log("KEEP-AWAKE: $message")
++}
+diff --git a/app/src/main/java/io/github/hypercar/settings/SettingsStore.kt b/app/src/main/java/io/github/hypercar/settings/SettingsStore.kt
+index f14c0b0..78e1edf 100644
+--- a/app/src/main/java/io/github/hypercar/settings/SettingsStore.kt
++++ b/app/src/main/java/io/github/hypercar/settings/SettingsStore.kt
+@@ -1,4 +1,4 @@
+-﻿package io.github.hypercar.settings
++package io.github.hypercar.settings
+ 
+ import android.content.Context
+ import android.content.SharedPreferences
+@@ -160,6 +160,16 @@ object SettingsStore {
+         SettingsRevision.bump()
+     }
+ 
++    /**
++     * 自绘投屏期间保持手机亮屏，并在采音就绪后自动进入纯黑遮罩（AMOLED 近似息屏）。
++     * Android 11 的地图虚拟屏不能设为 ALWAYS_UNLOCKED/TRUSTED，一旦锁屏就被锁屏界面盖住、
++     * 地图被暂停；12+ 有显示组隔离，默认关闭。
++     */
++    var projectionKeepAwake: Boolean
++        get() = p().getBoolean("projection_keep_awake",
++            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S)
++        set(v) = p().edit().putBoolean("projection_keep_awake", v).apply()
++
+     /** 实验：根据主屏使用权建立或释放视频通道。 */
+     var screenResourceLifecycle: Boolean
+         get() = p().getBoolean("screen_resource_lifecycle", false)
+@@ -418,6 +428,15 @@ object SettingsStore {
+         get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
+         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
+ 
++    /**
++     * 视频码率上限（kbps）。0 = 自动（沿用 [VideoEncodingPlan.bitrate] 公式，与旧版本完全一致）；
++     * 其它值只压低首页/地图编码器码率。下次连接或编码器重建时生效。
++     */
++    var videoBitrateKbps: Int
++        get() = p().getInt("video_bitrate_kbps", 0).takeIf { it in VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS } ?: 0
++        set(v) = p().edit().putInt("video_bitrate_kbps",
++            v.takeIf { it in VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS } ?: 0).apply()
++
+     internal var projectionTarget: ProjectionTarget
+         get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay
+         set(value) = p().edit().putString("projection_target", value.key).apply()
+diff --git a/app/src/main/java/io/github/hypercar/settings/VideoEncodingPlan.kt b/app/src/main/java/io/github/hypercar/settings/VideoEncodingPlan.kt
+index 90ec500..d6f5e95 100644
+--- a/app/src/main/java/io/github/hypercar/settings/VideoEncodingPlan.kt
++++ b/app/src/main/java/io/github/hypercar/settings/VideoEncodingPlan.kt
+@@ -34,6 +34,10 @@ internal fun carWithProvisionalSourceMaxEdge(supportFor: (VideoEncodingPlan) ->
+ data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val densityDpi: Int) {
+     val bitrate: Int get() = (width.toLong() * height * fps / 5).coerceIn(2_000_000L, 8_000_000L).toInt()
+ 
++    /** 用户码率上限（kbps，0=自动）：只压低自动公式的结果，从不抬高。 */
++    fun cappedBitrate(capKbps: Int): Int =
++        if (capKbps > 0) minOf(bitrate.toLong(), capKbps * 1000L).toInt() else bitrate
++
+     fun withReceiverMaxFps(limit: Int?): VideoEncodingPlan =
+         if (limit != null && limit in 1 until fps) copy(fps = limit) else this
+ 
+@@ -109,6 +113,9 @@ data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val
+     companion object {
+         internal const val DEFAULT_FPS = 30
+ 
++        /** 设置页可选码率上限（kbps）；0 = 自动（沿用 [bitrate] 公式）。 */
++        val BITRATE_CAP_OPTIONS_KBPS = listOf(0, 6000, 5000, 4000, 3000)
++
+         fun fit(viewportWidth: Int, viewportHeight: Int, requestedFps: Int = DEFAULT_FPS): VideoEncodingPlan {
+             // Reject pathological dimensions; do not apply a software encoding pixel budget.
+             val w = viewportWidth.coerceIn(320, 16384)
+diff --git a/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt b/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt
+index 6bed55a..59493dd 100644
+--- a/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt
++++ b/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt
+@@ -225,6 +225,7 @@ fun SettingsScreen(
+                         AudioSection()
+                         ResolutionSection()
+                         ScreenResourceSection()
++                        KeepAwakeSection()
+                     }
+                     SettingsPage.Permissions -> {
+                         PermissionSettingsSection()
+@@ -1133,6 +1134,7 @@ private fun ResolutionSection() {
+     var widthText by rememberSaveable { mutableStateOf(SettingsStore.videoWidth.toString()) }
+     var heightText by rememberSaveable { mutableStateOf(SettingsStore.videoHeight.toString()) }
+     var fps by rememberSaveable { mutableStateOf(SettingsStore.videoFps) }
++    var bitrateKbps by rememberSaveable { mutableStateOf(SettingsStore.videoBitrateKbps) }
+     var videoCodec by rememberSaveable { mutableStateOf(SettingsStore.videoCodec) }
+     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+         SectionLabel(text = stringResource(R.string.phone_resolution_and_frame_rate))
+@@ -1190,6 +1192,20 @@ private fun ResolutionSection() {
+                 SettingsStore.videoFps = selected
+             }
+             Spacer(modifier = Modifier.height(12.dp))
++            // 码率上限：0=自动（原公式）；其它档只压低首页/地图编码器码率，下次连接生效。
++            Text(stringResource(R.string.phone_video_bitrate_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
++            val autoBitrateLabel = stringResource(R.string.phone_video_bitrate_auto)
++            AdaptiveChoiceGroup(
++                options = io.github.hypercar.settings.VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS.map {
++                    it to if (it == 0) autoBitrateLabel else "${it / 1000} Mbps"
++                },
++                selected = bitrateKbps,
++                onSelect = { bitrateKbps = it; SettingsStore.videoBitrateKbps = it },
++                labelStyle = MaterialTheme.typography.labelMedium,
++            )
++            Text(stringResource(R.string.phone_video_bitrate_hint),
++                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
++            Spacer(modifier = Modifier.height(12.dp))
+             Text(stringResource(R.string.phone_video_codec_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+             AdaptiveChoiceGroup(
+                 options = listOf("h264" to "H.264", "hevc" to stringResource(R.string.phone_prefer_hevc)),
+@@ -1224,6 +1240,11 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
+         style = MaterialTheme.typography.bodySmall,
+         color = TextSecondary,
+     )
++    Text(
++        text = stringResource(R.string.phone_video_fps_old_phone_hint),
++        style = MaterialTheme.typography.bodySmall,
++        color = TextSecondary,
++    )
+ }
+ 
+ /* ---------- 开关组 ---------- */
+@@ -1292,6 +1313,31 @@ private fun ScreenResourceSection() {
+     }
+ }
+ 
++/** Android 11 锁屏会让地图虚拟屏被锁屏界面盖住；投屏期间改用亮屏 + 纯黑遮罩。 */
++@Composable
++private fun KeepAwakeSection() {
++    val context = LocalContext.current
++    var keepAwake by rememberSaveable { mutableStateOf(SettingsStore.projectionKeepAwake) }
++    GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
++        SwitchRow(
++            title = stringResource(R.string.phone_keep_awake_setting),
++            subtitle = stringResource(R.string.phone_keep_awake_hint),
++            checked = keepAwake,
++            onCheckedChange = {
++                SettingsStore.projectionKeepAwake = it
++                keepAwake = it
++                io.github.hypercar.carui.ProjectionKeepAwake.settingChanged(context)
++            },
++        )
++        TextButton(
++            onClick = { io.github.hypercar.carui.ProjectionKeepAwake.openBlackout(context, reason = "settings") },
++            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
++        ) {
++            Text(stringResource(R.string.phone_keep_awake_open), style = MaterialTheme.typography.labelMedium)
++        }
++    }
++}
++
+ @OptIn(ExperimentalMaterial3Api::class)
+ @Composable
+ private fun AudioSection() {
+diff --git a/app/src/main/res/values-b+zh+Hans/phone_strings.xml b/app/src/main/res/values-b+zh+Hans/phone_strings.xml
+index ba74af3..cc113ba 100644
+--- a/app/src/main/res/values-b+zh+Hans/phone_strings.xml
++++ b/app/src/main/res/values-b+zh+Hans/phone_strings.xml
+@@ -341,6 +341,10 @@
+     <string name="phone_hevc_fallback_hint">"HEVC 需要车机和手机支持；CarWith 可硬件转码并铺满车机主屏，不可用时回退 H.264。"</string>
+     <string name="phone_frame_rate">"帧率"</string>
+     <string name="phone_frame_rate_hint">"所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。"</string>
++    <string name="phone_video_fps_old_phone_hint">"老款手机建议选 30 fps：渲染和编码负载约减半，音频和触控更稳定。下次连接生效。"</string>
++    <string name="phone_video_bitrate_next_connection">"视频码率上限（下次连接生效）"</string>
++    <string name="phone_video_bitrate_auto">"自动"</string>
++    <string name="phone_video_bitrate_hint">"自动沿用内置码率（最高 8 Mbps）。调低上限可减轻老款手机的编码和 Wi-Fi 负担，快速变化的画面细节会略有损失。"</string>
+     <string name="phone_auto_connect_setting">"上车自动连接"</string>
+     <string name="phone_auto_connect_ready">"启动条件已满足，可开启待机监听与自动重连"</string>
+     <string name="phone_compatibility_caff">"主动尝试 iAP2（兼容）"</string>
+@@ -447,4 +451,9 @@
+     <string name="phone_show_developer_menu">显示开发者菜单</string>
+     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
+     <string name="phone_no_developer_options">暂无开发者选项</string>
++    <string name="phone_keep_awake_setting">"投屏时保持亮屏并纯黑遮罩"</string>
++    <string name="phone_keep_awake_hint">"仅自绘界面：投屏期间保持手机亮屏不锁屏，采音就绪后自动显示纯黑遮罩，车机地图持续渲染。请勿按电源键。Android 11 建议开启"</string>
++    <string name="phone_keep_awake_open">"立即纯黑遮罩"</string>
++    <string name="phone_blackout_exit_hint">"双击退出 · 车机投屏继续运行"</string>
++    <string name="phone_blackout_notification_action">"纯黑遮罩"</string>
+ </resources>
+diff --git a/app/src/main/res/values/phone_strings.xml b/app/src/main/res/values/phone_strings.xml
+index 1ec0174..3f01c68 100644
+--- a/app/src/main/res/values/phone_strings.xml
++++ b/app/src/main/res/values/phone_strings.xml
+@@ -341,6 +341,10 @@
+     <string name="phone_hevc_fallback_hint">"HEVC requires support on both devices. CarWith can use hardware transcoding to fill the main screen and falls back to H.264 when needed."</string>
+     <string name="phone_frame_rate">"Frame rate"</string>
+     <string name="phone_frame_rate_hint">"The selected frame rate is a target. A lower limit reported by the head unit takes priority."</string>
++    <string name="phone_video_fps_old_phone_hint">"On older phones, 30 fps is recommended: it roughly halves rendering and encoding load and keeps audio and touch responsive. Applies at the next connection."</string>
++    <string name="phone_video_bitrate_next_connection">"Video bitrate limit (next connection)"</string>
++    <string name="phone_video_bitrate_auto">"Auto"</string>
++    <string name="phone_video_bitrate_hint">"Auto keeps the built-in bitrate (up to 8 Mbps). A lower limit reduces encoder and Wi-Fi load on older phones, at the cost of some detail during fast motion."</string>
+     <string name="phone_auto_connect_setting">"Auto-connect when entering the car"</string>
+     <string name="phone_auto_connect_ready">"Ready to listen in standby and reconnect automatically"</string>
+     <string name="phone_compatibility_caff">"Try outbound iAP2 (compatibility)"</string>
+@@ -447,4 +451,9 @@
+     <string name="phone_show_developer_menu">Show developer menu</string>
+     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
+     <string name="phone_no_developer_options">No developer options available</string>
++    <string name="phone_keep_awake_setting">"Keep phone awake with black screen while projecting"</string>
++    <string name="phone_keep_awake_hint">"Self-drawn UI only. Keeps the phone screen on and unlocked, and shows a pure black overlay after audio starts, so the car map keeps rendering. Do not press the power button. Recommended on Android 11."</string>
++    <string name="phone_keep_awake_open">"Black screen now"</string>
++    <string name="phone_blackout_exit_hint">"Double-tap to exit · car projection keeps running"</string>
++    <string name="phone_blackout_notification_action">"Black screen"</string>
+ </resources>
+diff --git a/app/src/main/res/values/themes.xml b/app/src/main/res/values/themes.xml
+index e8ef03c..37a587b 100644
+--- a/app/src/main/res/values/themes.xml
++++ b/app/src/main/res/values/themes.xml
+@@ -6,4 +6,13 @@
+         <item name="android:navigationBarColor">@color/deep_space</item>
+         <item name="android:windowLightStatusBar">false</item>
+     </style>
++
++    <!-- 投屏纯黑遮罩：启动预览窗口也是纯黑，避免闪一下深空背景色。 -->
++    <style name="Theme.HyperCar.Blackout" parent="android:Theme.Material.NoActionBar.Fullscreen">
++        <item name="android:windowBackground">@android:color/black</item>
++        <item name="android:statusBarColor">@android:color/black</item>
++        <item name="android:navigationBarColor">@android:color/black</item>
++        <item name="android:windowAnimationStyle">@null</item>
++        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
++    </style>
+ </resources>
+diff --git a/app/src/test/java/io/github/hypercar/settings/VideoEncodingPlanTest.kt b/app/src/test/java/io/github/hypercar/settings/VideoEncodingPlanTest.kt
+index d3346ea..24ac27e 100644
+--- a/app/src/test/java/io/github/hypercar/settings/VideoEncodingPlanTest.kt
++++ b/app/src/test/java/io/github/hypercar/settings/VideoEncodingPlanTest.kt
+@@ -185,4 +185,17 @@ class VideoEncodingPlanTest {
+         assertEquals(720, plan.height)
+         assertEquals(24, plan.fps)
+     }
++
++    @Test fun bitrateCapOnlyLowersTheAutomaticBitrate() {
++        val bmw = VideoEncodingPlan.fit(2736, 800, 60)
++        // 自动档（0）与旧公式完全一致。
++        assertEquals(8_000_000, bmw.bitrate)
++        assertEquals(bmw.bitrate, bmw.cappedBitrate(0))
++        assertEquals(4_000_000, bmw.cappedBitrate(4000))
++        assertEquals(3_000_000, VideoEncodingPlan.fit(2736, 800, 30).cappedBitrate(3000))
++        // 上限高于自动码率时不抬高。
++        val small = VideoEncodingPlan.fit(1280, 720, 30)
++        assertEquals(small.bitrate, small.cappedBitrate(6000))
++        assertTrue(VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS.first() == 0)
++    }
+ }
+-- 
+2.36.0.windows.1
+

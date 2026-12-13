@@ -1,0 +1,171 @@
+From 6aeee17ea2633ca374cb9bbc121ca04cddc81697 Mon Sep 17 00:00:00 2001
+From: android11-port <android11-port@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:21:27 +0800
+Subject: [PATCH 3/4] fix: run Android 11 AudioRecord creation and start inside
+ shell foreground workaround
+
+---
+ .../github/hypercar/spike/Api30ShellAudio.kt  | 46 ++++++++++---------
+ .../hypercar/spike/ShellPlaybackAudio.kt      | 16 +++++--
+ .../hypercar/spike/SplitPlaybackAudio.kt      | 24 ++++++++--
+ 3 files changed, 57 insertions(+), 29 deletions(-)
+
+diff --git a/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt b/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt
+index b14c0d3..921c328 100644
+--- a/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/Api30ShellAudio.kt
+@@ -3,7 +3,6 @@ package io.github.hypercar.spike
+ import android.app.Application
+ import android.app.Instrumentation
+ import android.content.Context
+-import android.media.AudioRecord
+ import android.os.Build
+ import android.os.SystemClock
+ import android.util.Log
+@@ -19,9 +18,9 @@ import java.util.concurrent.TimeUnit
+  *    `startOp(RECORD_AUDIO)` 被拒，`startRecording()` 后状态停在 STOPPED（日志 "not recording"）。
+  *    建录音期间临时把 `mInitialApplication` 换成 opPackageName=com.android.shell 的 Application。
+  *
+- * 2. **前台能力**：Android 11 对 RECORD_AUDIO 校验 uid 的「使用期间」前台能力；shell 的
+- *    app_process 不在 AMS 进程表里，始终算后台。启动失败时短暂拉起 shell 自己的
+- *    HeapDumpActivity 让 uid 2000 进入前台，开始录音后立即 force-stop com.android.shell
++ * 2. **前台能力**：Android 11 对 RECORD_AUDIO 校验 uid 的「使用期间」前台能力，创建和开始录音
++ *    时各查一次；shell 的 app_process 不在 AMS 进程表里，始终算后台。失败时短暂拉起 shell 自己的
++ *    HeapDumpActivity 让 uid 2000 进入前台，在窗口内创建并开始录音后立即 force-stop com.android.shell
+  *    （只结束 shell 包里由 AMS 管理的进程，Shizuku 服务进程不受影响）。与 scrcpy 在 Android 11
+  *    上的做法一致；要求手机已解锁亮屏，期间手机屏幕会短暂闪一下。
+  */
+@@ -63,38 +62,41 @@ internal object Api30ShellAudio {
+     }
+ 
+     /**
+-     * 让所有 [records] 进入录音状态。返回 null 表示成功，否则返回失败说明。
+-     * 12+ 只调用一次 startRecording，与原逻辑相同。
++     * 运行一次「创建并开始录音」。12+ 只执行一次，异常原样抛出，与原逻辑相同。
++     *
++     * Android 11 上 RECORD_AUDIO 的 AppOps 检查在**创建**（checkOp）和**开始**（startOp）各做一次，
++     * 两次都看 uid 是否在前台（实车日志：身份改对后创建即失败 "Cannot create AudioRecord"）。
++     * 所以先直接试一次；失败则拉起 shell 前台窗口，在窗口内每 100ms 整体重试（每次重新创建），
++     * 最后关闭窗口。[attempt] 失败时必须自行释放本次创建的录音。
++     * uid 2000 属于服务 uid，录音开始后 AudioPolicy 不会因回到后台而静音。
+      */
+-    fun startRecording(records: List<AudioRecord>): String? {
+-        if (startAll(records)) {
++    fun <T> createAndStart(attempt: () -> T): T {
++        val first = runCatching(attempt)
++        if (first.isSuccess) {
+             lastStartDetail = ""
+-            return null
++            return first.getOrThrow()
+         }
+-        if (!active) return "not recording"
++        if (!active) return first.getOrThrow()
++        var lastError = first.exceptionOrNull()!!
+         val launch = shell("am", "start", "-n", "com.android.shell/.HeapDumpActivity")
+         var started = 0
+         try {
+-            for (attempt in 1..15) {
++            for (index in 1..15) {
+                 SystemClock.sleep(100)
+-                if (startAll(records)) {
+-                    started = attempt
+-                    break
++                val result = runCatching(attempt)
++                if (result.isSuccess) {
++                    started = index
++                    return result.getOrThrow()
+                 }
++                lastError = result.exceptionOrNull()!!
+             }
+         } finally {
+             val stop = shell("am", "force-stop", "com.android.shell")
+             lastStartDetail = "api30 shell foreground start=${if (started > 0) "ok attempt=$started" else "failed"}; $launch; $stop"
+             Log.i(TAG, "CARUI-AUDIO: $lastStartDetail")
+         }
+-        if (started > 0) return null
+-        return "not recording (api30: RECORD_AUDIO app-op still denied after shell foreground window; $launch; " +
+-            "phone must be unlocked with screen on)"
+-    }
+-
+-    private fun startAll(records: List<AudioRecord>): Boolean = records.all { record ->
+-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) runCatching { record.startRecording() }
+-        record.recordingState == AudioRecord.RECORDSTATE_RECORDING
++        throw IllegalStateException("${lastError.message} (api30: RECORD_AUDIO still denied inside shell foreground window; " +
++            "$launch; phone must be unlocked with screen on)", lastError)
+     }
+ 
+     private fun shell(vararg command: String): String = runCatching {
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt b/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
+index dbfa9e3..3851fc5 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
+@@ -139,10 +139,20 @@ class ShellPlaybackAudio {
+                 }
+                 return Api30ShellAudio.withShellOpPackage(context) { builder.build() }
+             }
+-            val record = createRecord()
++            // 12+：与原逻辑相同，创建、校验、开始各一次。Android 11：失败时在 shell 前台窗口内整体重试。
++            val record = Api30ShellAudio.createAndStart {
++                val candidate = createRecord()
++                try {
++                    check(candidate.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
++                    candidate.startRecording()
++                    check(candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "not recording" }
++                    candidate
++                } catch (error: Exception) {
++                    runCatching { candidate.release() }
++                    throw error
++                }
++            }
+             recorder = record
+-            check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord not initialized" }
+-            Api30ShellAudio.startRecording(listOf(record))?.let { error(it) }
+             val captureVolume = CaptureVolume(context)
+             volume = captureVolume
+             val routeStatus = if (Api30ShellAudio.active) captureVolume.preferCaptureRouteNow() else ""
+diff --git a/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt b/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt
+index 001185c..3416730 100644
+--- a/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/SplitPlaybackAudio.kt
+@@ -30,18 +30,34 @@ internal class SplitPlaybackAudio {
+         return try {
+             val (mediaRule, navigationRule) = playbackUidRules(navigationUid)
+             val policy = PolicyInputFactory(context)
+-            val mediaInput = policy.open(mediaRule)
++            // 12+：与原逻辑相同，两条轨各打开、开始一次。Android 11：创建和开始都要求 uid 在前台，
++            // 失败时在 shell 前台窗口内整体重试；每次失败都先释放本次打开的两条策略轨。
++            val (mediaInput, nav) = Api30ShellAudio.createAndStart {
++                val mediaLane = policy.open(mediaRule)
++                val navLane = try { policy.open(navigationRule) } catch (error: Exception) {
++                    mediaLane.close()
++                    throw error
++                }
++                try {
++                    listOf(mediaLane.record, navLane.record).forEach { record ->
++                        record.startRecording()
++                        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
++                    }
++                    mediaLane to navLane
++                } catch (error: Exception) {
++                    navLane.close()
++                    mediaLane.close()
++                    throw error
++                }
++            }
+             val media = PlaybackMediaRecorder(mediaInput, policy.audio, replacesPolicy = true) {
+                 // Re-opening the old sink leaves the same remote output and its lost patch.
+                 policy.open(mediaRule)
+             }
+             current.media = media
+             cleanup.own { media.close() }
+-            val nav = policy.open(navigationRule)
+             cleanup.own { nav.close() }
+             val records = listOf(mediaInput.record, nav.record)
+-            // 12+ 与原逻辑相同（逐个 startRecording 一次）；Android 11 失败时借 shell 前台窗口重试。
+-            Api30ShellAudio.startRecording(records)?.let { error("policy sink $it") }
+             val pipes = records.map {
+                 ParcelFileDescriptor.createPipe().also { pipe -> pipe.forEach { fd -> cleanup.own { fd.close() } } }
+             }
+-- 
+2.36.0.windows.1
+

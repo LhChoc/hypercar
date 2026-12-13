@@ -1,0 +1,1449 @@
+From 75ba07ea24c35c44100d5d7ef6005d6ff9d169ce Mon Sep 17 00:00:00 2001
+From: android11-port <android11-port@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:50:55 +0800
+Subject: [PATCH 1/4] feat: adapt Android 11 (API 30) and add debug CI workflow
+
+---
+ .github/workflows/android11-debug.yml         | 153 ++++++++++++++++++
+ app/build.gradle.kts                          |  15 +-
+ app/src/main/AndroidManifest.xml              |  16 +-
+ .../hypercar/autowake/CarCompanionWake.kt     |   1 +
+ .../github/hypercar/bluetooth/BtProfiles.kt   |  14 +-
+ .../hypercar/carui/CarSpeechValidation.kt     |   5 +
+ .../hypercar/carui/DialerCallNotification.kt  |   5 +-
+ .../io/github/hypercar/iap2/Iap2Bluetooth.kt  |   8 +-
+ .../io/github/hypercar/iap2/Iap2CallState.kt  |  48 ++++--
+ .../github/hypercar/iap2/Iap2InCallService.kt |   8 +-
+ .../hypercar/net/SpecifierPermissions.kt      |   2 +-
+ .../hypercar/net/WifiJoinDiagnostics.kt       |   5 +-
+ .../java/io/github/hypercar/net/WifiJoiner.kt |  47 +++++-
+ .../io/github/hypercar/perm/AppPermissions.kt |  61 ++++++-
+ .../github/hypercar/session/HyperCarRepo.kt   | 100 +++++++++---
+ .../hypercar/spike/PlaybackAudioContext.java  |   5 +
+ .../hypercar/spike/ShellBluetoothDiscovery.kt |  64 +++++---
+ .../github/hypercar/spike/ShellCallAudio.kt   |  15 +-
+ .../hypercar/spike/ShellCallStateMonitor.kt   |  40 +++--
+ .../io/github/hypercar/spike/ShellCarWifi.kt  |   4 +
+ .../hypercar/spike/ShellPlaybackAudio.kt      |   9 +-
+ .../spike/ShellTelephonyRegistry.java         |   5 +
+ .../hypercar/spike/ShellWifiSelection.kt      |   5 +-
+ .../io/github/hypercar/spike/SpikeCaster.kt   |  15 +-
+ .../io/github/hypercar/ui/MainActivity.kt     |   6 +-
+ .../hypercar/ui/screens/SettingsScreen.kt     |   8 +-
+ .../hypercar/ui/screens/YadeaHomeScreen.kt    |  17 +-
+ .../java/io/github/hypercar/yadea/YadeaAp.kt  |   6 +-
+ .../io/github/hypercar/yadea/YadeaAudio.kt    |   4 +-
+ 29 files changed, 556 insertions(+), 135 deletions(-)
+ create mode 100644 .github/workflows/android11-debug.yml
+
+diff --git a/.github/workflows/android11-debug.yml b/.github/workflows/android11-debug.yml
+new file mode 100644
+index 0000000..24b6be3
+--- /dev/null
++++ b/.github/workflows/android11-debug.yml
+@@ -0,0 +1,153 @@
++# HyperCar android11 分支 —— Android 11（API 30）降级构建，产出 Debug APK。
++#
++# 用途：一加 7 Pro（Android 11，arm64-v8a）连接宝马 ID8.5 无线 CarPlay（自绘 UI 模式）。
++# 与 android-ci.yml 的差异：
++#   - 只构建 Debug（AGP 自动生成的 debug 证书签名），不需要任何签名 Secrets，不发布 Release；
++#   - Rust 核心层只编 arm64-v8a，NDK 平台级别 30（与 minSdk 30 对齐）；
++#   - 额外跑 :app:lintDebug，只启用 API 级别检查（NewApi 等），拦截漏加的 SDK_INT 判断。
++#
++# 版本号同样读取仓库根 version.properties；CI 不递增。
++name: Build Android 11 Debug APK
++
++on:
++  push:
++    branches: [android11]
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++concurrency:
++  group: android11-debug-${{ github.ref }}
++  cancel-in-progress: true
++
++jobs:
++  build:
++    name: 构建 Android 11 Debug APK
++    runs-on: ubuntu-latest
++    timeout-minutes: 55
++    steps:
++      - name: 检出代码
++        uses: actions/checkout@v4
++
++      # AGP 8.5 要求 JDK 17，且与 app/build.gradle.kts 的 jvmTarget 一致
++      - name: 安装 JDK 17
++        uses: actions/setup-java@v4
++        with:
++          distribution: temurin
++          java-version: '17'
++
++      # ---- Rust 核心层：仅 arm64-v8a，平台级别 30 ----
++      - name: 安装 Rust（aarch64-linux-android 目标）
++        uses: dtolnay/rust-toolchain@stable
++        with:
++          targets: aarch64-linux-android
++
++      - name: 安装 NDK
++        uses: nttld/setup-ndk@v1
++        id: setup-ndk
++        with:
++          ndk-version: r27c
++          link-to-sdk: true
++
++      - name: 缓存 cargo-ndk
++        uses: actions/cache@v4
++        with:
++          path: ~/.cargo/bin/cargo-ndk
++          key: cargo-ndk-${{ runner.os }}
++
++      - name: 安装 cargo-ndk
++        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
++
++      # 与 android-ci.yml 分开缓存：平台级别不同，产物不能混用
++      - name: 缓存 rust-core 编译产物
++        uses: actions/cache@v4
++        with:
++          path: |
++            rust-core/target
++          key: rust-core-api30-${{ runner.os }}-${{ hashFiles('rust-core/Cargo.toml', 'rust-core/Cargo.lock') }}
++          restore-keys: rust-core-api30-${{ runner.os }}-
++
++      # 平台级别用长参数 --platform：cargo-ndk 3.x 的短参数是 -p，4.x 改成了 -P，
++      # 4.x 里的 -p 会被当成 cargo 的 --package 透传，长参数在两个版本里含义一致。
++      - name: 编译 Rust 核心层 → jniLibs（arm64-v8a，API 30）
++        env:
++          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
++          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
++          CMAKE_GENERATOR: Ninja
++          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
++        run: |
++          set -eu
++          command -v cmake
++          command -v ninja
++          cargo ndk --version
++          cd rust-core
++          cargo ndk -t arm64-v8a --platform 30 -o ../app/src/main/jniLibs build --release
++          ls -la ../app/src/main/jniLibs/arm64-v8a/
++          test -f ../app/src/main/jniLibs/arm64-v8a/libhypercar_core.so
++
++      - name: 配置 Gradle
++        uses: gradle/actions/setup-gradle@v4
++
++      # 每台 runner 首次构建都会新生成 ~/.android/debug.keystore；签名一变，
++      # 手机上覆盖安装会报 INSTALL_FAILED_UPDATE_INCOMPATIBLE（只能卸载重装，丢配对记录）。
++      # 缓存它让各次 Debug 包证书保持一致（缓存 7 天未访问会被 GitHub 回收）。
++      - name: 缓存 debug 签名证书
++        uses: actions/cache@v4
++        with:
++          path: ~/.android/debug.keystore
++          key: android-debug-keystore-v1
++
++      - name: 构建 Debug APK
++        run: |
++          set -eu
++          chmod +x gradlew
++          ./gradlew :app:assembleDebug --stacktrace
++
++      - name: 校验 APK
++        id: package
++        run: |
++          set -eu
++          ls -la app/build/outputs/apk/debug/
++          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
++          test -f "$APK" || { echo "::error::未找到 Debug APK"; exit 1; }
++          unzip -l "$APK" | grep -q "lib/arm64-v8a/libhypercar_core.so" \
++            || { echo "::error::APK 内缺少 libhypercar_core.so——cargo-ndk 产物未进入打包目录"; exit 1; }
++          VERSION=$(sed -n 's/^versionName=//p' version.properties | tr -d '[:space:]')
++          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
++          {
++            echo "### HyperCar ${VERSION}（Android 11 Debug）"
++            echo
++            echo "| 项 | 值 |"
++            echo "|---|---|"
++            echo "| APK | $(basename "$APK") |"
++            echo "| 大小 | $(du -h "$APK" | cut -f1) |"
++            echo "| SHA-256 | $(sha256sum "$APK" | cut -d' ' -f1) |"
++            echo
++            echo "安装：adb install -r $(basename "$APK")"
++          } >> "$GITHUB_STEP_SUMMARY"
++
++      - name: 上传 Debug APK
++        uses: actions/upload-artifact@v4
++        with:
++          name: HyperCar-${{ steps.package.outputs.version }}-android11-debug
++          path: app/build/outputs/apk/debug/*.apk
++          if-no-files-found: error
++          retention-days: 30
++          overwrite: 'true'
++
++      # 放在出包之后：lint 报错时本次运行标红，但 APK 仍可下载
++      - name: Lint（API 兼容检查）
++        run: |
++          set -eu
++          ./gradlew :app:lintDebug -Phypercar.lintApiOnly=true --stacktrace
++
++      - name: 上传 Lint 报告
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: lint-android11-debug-${{ github.sha }}
++          path: |
++            app/build/reports/lint-results-debug.*
++          if-no-files-found: ignore
++          retention-days: 14
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 63e1dc6..beabef8 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -27,9 +27,11 @@ android {
+ 
+     defaultConfig {
+         applicationId = "io.github.hypercar"
+-        // minSdk 31：静默连车机热点（cmd wifi connect-network）与 FGS connectedDevice
+-        // 豁免链路在 Android 12+ 才完整；HyperOS4（Android 17/SDK 37）向下兼容。
+-        minSdk = 31
++        // minSdk 30：android11 分支为一加 7 Pro（Android 11）降级。API 31+ 能力
++        // （BLUETOOTH_CONNECT/SCAN、TelephonyCallback、setCommunicationDevice、
++        // NetworkCallback(flags)、CompanionDevice presence 等）在调用处按
++        // Build.VERSION.SDK_INT 分支；静默连车机热点与 FGS 豁免链路在 Android 12+ 才完整。
++        minSdk = 30
+         // targetSdk 34：与 cardeck 一致——Android 15+ 对 mediaProjection FGS 的
+         // 额外 AppOps 校验、以及悬浮窗可见性补充条款都不触发（HyperOS4 实测宽容）。
+         targetSdk = 34
+@@ -113,6 +115,13 @@ android {
+             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+         }
+     }
++    lint {
++        // android11-debug CI 传 -Phypercar.lintApiOnly=true：只跑 API 级别相关检查，
++        // NewApi（error）漏掉版本判断即失败；其它既有 lint 问题不在这条流水线拦截。
++        if (providers.gradleProperty("hypercar.lintApiOnly").orNull == "true") {
++            checkOnly += setOf("NewApi", "InlinedApi", "UnusedAttribute")
++        }
++    }
+ }
+ 
+ dependencies {
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 663c8d1..db2650c 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -18,15 +18,23 @@
+         android:name="android.permission.NEARBY_WIFI_DEVICES"
+         android:usesPermissionFlags="neverForLocation"
+         tools:targetApi="33" />
+-    <!-- 位置权限：Android 12/12L 的 WifiNetworkSpecifier 兜底路径仍需要（manifest 必须成对声明） -->
++    <!-- 位置权限：Android 11–12L 的 WifiNetworkSpecifier 兜底路径仍需要（manifest 必须成对声明）；
++         Android 11 的蓝牙扫描与 Wi-Fi P2P 也只认 ACCESS_FINE_LOCATION。 -->
+     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+ 
+     <!-- 蓝牙：iAP2 RFCOMM + 上车 ACL 广播唤醒（秒连链路的第一环）。
+          BLUETOOTH_SCAN 标 neverForLocation：本项目只用 ACL 广播，不用扫描结果推断位置，
+-         声明后 Android 12/12L 不再因蓝牙索要定位权限。 -->
+-    <uses-permission android:name="android.permission.BLUETOOTH" />
+-    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
++         声明后 Android 12/12L 不再因蓝牙索要定位权限。
++         Android 11（API 30）没有下面三项 API 31 权限：RFCOMM/配对/Profile 代理靠安装时授予的
++         BLUETOOTH，可被发现/BLE 广播/取消发现靠 BLUETOOTH_ADMIN，扫描另需上面的
++         ACCESS_FINE_LOCATION。maxSdkVersion=30 让 12+ 不再挂这两项旧权限。 -->
++    <uses-permission
++        android:name="android.permission.BLUETOOTH"
++        android:maxSdkVersion="30" />
++    <uses-permission
++        android:name="android.permission.BLUETOOTH_ADMIN"
++        android:maxSdkVersion="30" />
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+     <!-- 手动连接无 Shizuku 时才按需请求；不列入启动必需权限。 -->
+     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+diff --git a/app/src/main/java/io/github/hypercar/autowake/CarCompanionWake.kt b/app/src/main/java/io/github/hypercar/autowake/CarCompanionWake.kt
+index 665bc37..2fd9fa8 100644
+--- a/app/src/main/java/io/github/hypercar/autowake/CarCompanionWake.kt
++++ b/app/src/main/java/io/github/hypercar/autowake/CarCompanionWake.kt
+@@ -233,6 +233,7 @@ object CarCompanionWake {
+         return removed
+     }
+ 
++    @androidx.annotation.RequiresApi(33)
+     fun appeared(context: Context, info: AssociationInfo) {
+         if (!supported(context) || !HyperCarRepo.automaticConnectionAllowed) return
+         val address = info.deviceMacAddress?.toString() ?: return
+diff --git a/app/src/main/java/io/github/hypercar/bluetooth/BtProfiles.kt b/app/src/main/java/io/github/hypercar/bluetooth/BtProfiles.kt
+index 3e72819..848d81c 100644
+--- a/app/src/main/java/io/github/hypercar/bluetooth/BtProfiles.kt
++++ b/app/src/main/java/io/github/hypercar/bluetooth/BtProfiles.kt
+@@ -1,6 +1,5 @@
+ package io.github.hypercar.bluetooth
+ 
+-import android.Manifest
+ import android.bluetooth.BluetoothAdapter
+ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothHeadset
+@@ -10,14 +9,15 @@ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+ import android.content.IntentFilter
+-import android.content.pm.PackageManager
+ import android.media.AudioDeviceInfo
+ import android.media.AudioManager
+ import android.os.Build
+ import android.os.SystemClock
+ import android.util.Log
++import androidx.annotation.RequiresApi
+ import androidx.core.content.ContextCompat
+ import androidx.core.content.IntentCompat
++import io.github.hypercar.perm.AppPermissions
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.channels.Channel
+ import kotlinx.coroutines.withTimeoutOrNull
+@@ -79,8 +79,7 @@ object BtProfiles {
+ 
+     /** Call off the main thread. Missing permission, proxy or transition state is unknown. */
+     internal fun classicAudioState(context: Context, address: String): Pair<Boolean, Boolean>? {
+-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+-            PackageManager.PERMISSION_GRANTED) return null
++        if (!AppPermissions.hasBluetoothConnect(context)) return null
+         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter ?: return null
+         val device = runCatching { adapter.getRemoteDevice(address.uppercase(Locale.US)) }.getOrNull() ?: return null
+         fun connected(profile: Int): Boolean? {
+@@ -358,7 +357,7 @@ internal class CarPbapStatus(context: Context, private val address: String) :
+ 
+     fun connectionState(): CarPbapReadings.Sample? {
+         val (before, proxy) = synchronized(lock) {
+-            if (closed || app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return null
++            if (closed || !AppPermissions.hasBluetoothConnect(app)) return null
+             readings.snapshot() to profileProxy?.takeIf { available }
+         }
+         val listedConnected = before.reported != false && proxy != null && runCatching {
+@@ -583,7 +582,9 @@ internal class CarHfpAudio(context: Context, private val address: String, privat
+         val active = synchronized(lock) { if (closed || !current()) return null else headset }
+         val before = route.snapshot()
+         val profileSco = active?.takeIf { it.available }?.let { querySco(it.proxy) }
+-        val selectedSco = if (profileSco == true) null else selectedCallSco()
++        // 通话路由的 communicationDevice 是 Android 12 新增；11 上只剩 HEADSET 代理的读数，路由状态按未知处理。
++        val selectedSco = if (profileSco == true) null
++            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) selectedCallSco() else null
+         return synchronized(lock) {
+             if (closed || headset !== active) return@synchronized null
+             route.reconcileObservation(before, profileSco, selectedSco)
+@@ -591,6 +592,7 @@ internal class CarHfpAudio(context: Context, private val address: String, privat
+     }
+ 
+     @Suppress("DEPRECATION") // The audio service's SCO state distinguishes an available port from active audio.
++    @RequiresApi(Build.VERSION_CODES.S)
+     private fun selectedCallSco(): Boolean? {
+         val manager = audio ?: return null
+         return runCatching {
+diff --git a/app/src/main/java/io/github/hypercar/carui/CarSpeechValidation.kt b/app/src/main/java/io/github/hypercar/carui/CarSpeechValidation.kt
+index 2f6a9f9..555b3d3 100644
+--- a/app/src/main/java/io/github/hypercar/carui/CarSpeechValidation.kt
++++ b/app/src/main/java/io/github/hypercar/carui/CarSpeechValidation.kt
+@@ -1,6 +1,7 @@
+ package io.github.hypercar.carui
+ 
+ import android.Manifest
++import android.annotation.SuppressLint
+ import android.content.ComponentName
+ import android.content.Context
+ import android.content.Intent
+@@ -110,6 +111,8 @@ object CarSpeechValidation {
+         if (!valid(c)) { finish(c); return }
+         mutable.value = State(CarUiText(R.string.car_speech_checking), active = true)
+         runCatching {
++            // 外部音源 EXTRA_AUDIO_SOURCE* 是 API 33 常量；与 component() 相同的提示，显式守卫供 lint 识别。
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) throw CarUiTextError(CarUiText(R.string.car_speech_android_13), context)
+             val service = component(context)
+             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                 throw CarUiTextError(CarUiText(R.string.car_speech_mic_permission), context)
+@@ -212,6 +215,8 @@ object CarSpeechValidation {
+         if (old != null) { retire(old); capture = null }
+         main.post { old?.let { stopInput(it); close(it) }; mutable.value = State() }
+     }
++    // ERROR_LANGUAGE_* 为 API 31 常量，编译期内联；低版本识别服务不会回报这些码。
++    @SuppressLint("InlinedApi")
+     private fun errorLabel(code: Int): CarUiText = when (code) {
+         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> CarUiText(R.string.car_speech_no_permission)
+         SpeechRecognizer.ERROR_NO_MATCH -> CarUiText(R.string.car_speech_no_match)
+diff --git a/app/src/main/java/io/github/hypercar/carui/DialerCallNotification.kt b/app/src/main/java/io/github/hypercar/carui/DialerCallNotification.kt
+index 4230ec4..a189533 100644
+--- a/app/src/main/java/io/github/hypercar/carui/DialerCallNotification.kt
++++ b/app/src/main/java/io/github/hypercar/carui/DialerCallNotification.kt
+@@ -83,14 +83,15 @@ internal data class DialerCallNotification(
+                 .firstOrNull()
+         }
+ 
+-        fun isCallStyle(notification: Notification): Boolean =
++        // Notification.CallStyle 是 API 31 新增；Android 11 上不存在该模板，直接视为非 CallStyle。
++        fun isCallStyle(notification: Notification): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+             notification.extras.getString(Notification.EXTRA_TEMPLATE) == Notification.CallStyle::class.java.name
+ 
+         @Suppress("DEPRECATION") // API 31 lacks getParcelable(key, Class).
+         private fun fromNotification(context: Context, sbn: StatusBarNotification, xiaomi: Boolean): DialerCallNotification? {
+             val notification = sbn.notification
+             if (notification.visibility == Notification.VISIBILITY_SECRET) return null
+-            if (!isCallStyle(notification)) {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !isCallStyle(notification)) {
+                 return if (xiaomi && sbn.packageName == XIAOMI_IN_CALL_UI) fromXiaomiLegacy(context, sbn) else null
+             }
+             val extras = notification.extras
+diff --git a/app/src/main/java/io/github/hypercar/iap2/Iap2Bluetooth.kt b/app/src/main/java/io/github/hypercar/iap2/Iap2Bluetooth.kt
+index 99462ea..bccb4ea 100644
+--- a/app/src/main/java/io/github/hypercar/iap2/Iap2Bluetooth.kt
++++ b/app/src/main/java/io/github/hypercar/iap2/Iap2Bluetooth.kt
+@@ -1,6 +1,5 @@
+ package io.github.hypercar.iap2
+ 
+-import android.Manifest
+ import android.annotation.SuppressLint
+ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothManager
+@@ -11,13 +10,13 @@ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+ import android.content.IntentFilter
+-import android.content.pm.PackageManager
+ import android.os.Build
+ import android.os.SystemClock
+ import io.github.hypercar.bluetooth.BtProfiles
+ import io.github.hypercar.bluetooth.isBmwBluetoothName
+ import io.github.hypercar.headunit.HeadUnitProfiles
+ import io.github.hypercar.net.PhoneIdentitySnapshot
++import io.github.hypercar.perm.AppPermissions
+ import java.io.Closeable
+ import java.io.IOException
+ import java.io.InterruptedIOException
+@@ -404,9 +403,8 @@ class Iap2Bluetooth internal constructor(
+ 
+     private val sessionStarts = java.util.concurrent.atomic.AtomicInteger(0)
+ 
+-    fun hasPermission(): Boolean =
+-        appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+-            PackageManager.PERMISSION_GRANTED
++    // Android 11 没有 BLUETOOTH_CONNECT（直接查恒为拒绝），安装时的 BLUETOOTH 即可建 RFCOMM。
++    fun hasPermission(): Boolean = AppPermissions.hasBluetoothConnect(appContext)
+ 
+     /** 启动监听（入站）+ 出站循环。返回 false 表示蓝牙不可用/缺权限。 */
+     @SuppressLint("MissingPermission")
+diff --git a/app/src/main/java/io/github/hypercar/iap2/Iap2CallState.kt b/app/src/main/java/io/github/hypercar/iap2/Iap2CallState.kt
+index 5ea80f0..767dc81 100644
+--- a/app/src/main/java/io/github/hypercar/iap2/Iap2CallState.kt
++++ b/app/src/main/java/io/github/hypercar/iap2/Iap2CallState.kt
+@@ -1,10 +1,14 @@
+ package io.github.hypercar.iap2
+ 
+ import android.content.Context
++import android.os.Build
++import android.telephony.PhoneStateListener
+ import android.telephony.SubscriptionManager
+ import android.telephony.TelephonyCallback
+ import android.telephony.TelephonyManager
++import androidx.annotation.RequiresApi
+ import io.github.hypercar.shizuku.ShizukuTools
++import java.util.concurrent.Executor
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -145,11 +149,36 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
+ 
+     /** Android's polling APIs can return IDLE after IPC failure. Use confirmed per-SIM callbacks. */
+     private class CellularCallCallbacks(private val context: Context) {
+-        private class Listener : TelephonyCallback(), TelephonyCallback.CallStateListener {
+-            @Volatile var state: Int? = null
++        private interface Listener {
++            val state: Int?
++            fun register()
++            fun unregister()
++        }
++
++        @RequiresApi(Build.VERSION_CODES.S)
++        private class CallbackListener(private val phone: TelephonyManager) :
++            TelephonyCallback(), TelephonyCallback.CallStateListener, Listener {
++            @Volatile override var state: Int? = null
+             override fun onCallStateChanged(state: Int) { this.state = state }
++            override fun register() = phone.registerTelephonyCallback({ it.run() }, this)
++            override fun unregister() = phone.unregisterTelephonyCallback(this)
++        }
++
++        // Android 11 没有 TelephonyCallback：按订阅的 TelephonyManager 用 PhoneStateListener 监听，
++        // 注册后同样会立即回调一次当前状态。
++        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
++        private class LegacyListener(private val phone: TelephonyManager) :
++            PhoneStateListener(Executor { it.run() }), Listener {
++            @Volatile override var state: Int? = null
++            override fun onCallStateChanged(state: Int, phoneNumber: String?) { this.state = state }
++            override fun register() = phone.listen(this, PhoneStateListener.LISTEN_CALL_STATE)
++            override fun unregister() = phone.listen(this, PhoneStateListener.LISTEN_NONE)
+         }
+-        private val listeners = mutableMapOf<Int, Pair<TelephonyManager, Listener>>()
++
++        private fun listenerFor(phone: TelephonyManager): Listener =
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) CallbackListener(phone) else LegacyListener(phone)
++
++        private val listeners = mutableMapOf<Int, Listener>()
+         private var simRevision = -1L
+ 
+         @Suppress("MissingPermission")
+@@ -167,15 +196,14 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
+             }
+             val ids = subscriptions.activeSubscriptionInfoList?.map { it.subscriptionId }?.toSet() ?: return null
+             for (id in listeners.keys.toSet() - ids) {
+-                listeners.remove(id)?.let { (phone, listener) -> phone.unregisterTelephonyCallback(listener) }
++                listeners.remove(id)?.unregister()
+             }
+             for (id in ids - listeners.keys) {
+-                val phone = manager.createForSubscriptionId(id)
+-                val listener = Listener()
+-                phone.registerTelephonyCallback({ it.run() }, listener)
+-                listeners[id] = phone to listener
++                val listener = listenerFor(manager.createForSubscriptionId(id))
++                listener.register()
++                listeners[id] = listener
+             }
+-            val observed = ids.mapNotNull { listeners[it]?.second?.let { listener -> listener to listener.state } }
++            val observed = ids.mapNotNull { listeners[it]?.let { listener -> listener to listener.state } }
+             val states = observed.map { it.second }
+             val state = when {
+                 TelephonyManager.CALL_STATE_RINGING in states -> Iap2CallState.RINGING
+@@ -190,7 +218,7 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
+         }.getOrNull()
+ 
+         fun close() {
+-            listeners.values.forEach { (phone, listener) -> runCatching { phone.unregisterTelephonyCallback(listener) } }
++            listeners.values.forEach { listener -> runCatching { listener.unregister() } }
+             listeners.clear()
+         }
+     }
+diff --git a/app/src/main/java/io/github/hypercar/iap2/Iap2InCallService.kt b/app/src/main/java/io/github/hypercar/iap2/Iap2InCallService.kt
+index 1c8a98b..6eda3d3 100644
+--- a/app/src/main/java/io/github/hypercar/iap2/Iap2InCallService.kt
++++ b/app/src/main/java/io/github/hypercar/iap2/Iap2InCallService.kt
+@@ -221,9 +221,11 @@ class Iap2InCallService : InCallService() {
+         internal fun hasPhoneStatePermission(context: Context): Boolean =
+             context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+ 
+-        internal fun hasManageOngoingCallsPermission(context: Context): Boolean = runCatching {
+-            context.getSystemService(TelecomManager::class.java)?.hasManageOngoingCallsPermission() == true
+-        }.getOrDefault(false)
++        // MANAGE_ONGOING_CALLS 是 Android 12 新增；Android 11 上伴生应用无此授权，按未授权处理。
++        internal fun hasManageOngoingCallsPermission(context: Context): Boolean =
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) runCatching {
++                context.getSystemService(TelecomManager::class.java)?.hasManageOngoingCallsPermission() == true
++            }.getOrDefault(false) else false
+ 
+         internal fun access(context: Context): Iap2CallAccess = Iap2CallAccess(
+             phoneState = hasPhoneStatePermission(context),
+diff --git a/app/src/main/java/io/github/hypercar/net/SpecifierPermissions.kt b/app/src/main/java/io/github/hypercar/net/SpecifierPermissions.kt
+index e9e8c64..43618f6 100644
+--- a/app/src/main/java/io/github/hypercar/net/SpecifierPermissions.kt
++++ b/app/src/main/java/io/github/hypercar/net/SpecifierPermissions.kt
+@@ -15,7 +15,7 @@ import androidx.core.content.ContextCompat
+  *
+  * 分版本（对照 WifiJoiner 注释）：
+  *  - **Android 13+（API 33+）**：需 `NEARBY_WIFI_DEVICES`（本项目 manifest 已 `neverForLocation` 声明）。
+- *  - **Android 12 / 12L（API 31-32）**：需 `ACCESS_FINE_LOCATION`，**且定位服务必须开启**——
++ *  - **Android 11 / 12 / 12L（API 30-32）**：需 `ACCESS_FINE_LOCATION`，**且定位服务必须开启**——
+  *    只授权限不开定位，requestNetwork 照样失败。
+  *
+  * Shizuku 不再通过系统 connect-network 入网，因此有 Shizuku 时也必须满足这些权限。
+diff --git a/app/src/main/java/io/github/hypercar/net/WifiJoinDiagnostics.kt b/app/src/main/java/io/github/hypercar/net/WifiJoinDiagnostics.kt
+index 06e236a..798c6de 100644
+--- a/app/src/main/java/io/github/hypercar/net/WifiJoinDiagnostics.kt
++++ b/app/src/main/java/io/github/hypercar/net/WifiJoinDiagnostics.kt
+@@ -36,7 +36,10 @@ internal class WifiJoinDiagnostics(
+     val id: String = UUID.randomUUID().toString()
+     private val started = SystemClock.elapsedRealtime()
+     private val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+-    private val multiSta = runCatching { wifi?.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
++    // 查询接口为 API 31；Android 11 没有 local-only 多 STA 并发，specifier 与主 Wi-Fi 共用单个 STA。
++    private val multiSta: Boolean? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++        runCatching { wifi?.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
++    } else if (wifi != null) false else null
+     private var previousStation: String? = null
+     private var removeListener: (() -> Unit)? = null
+     private val failureEvidence = SpecifierJoinFailure.Evidence()
+diff --git a/app/src/main/java/io/github/hypercar/net/WifiJoiner.kt b/app/src/main/java/io/github/hypercar/net/WifiJoiner.kt
+index bcc1e32..177ad6b 100644
+--- a/app/src/main/java/io/github/hypercar/net/WifiJoiner.kt
++++ b/app/src/main/java/io/github/hypercar/net/WifiJoiner.kt
+@@ -54,10 +54,45 @@ class WifiJoiner(
+     private val connectivityManager =
+         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+ 
+-    /** 当前持有的网络回调（join 时注册，供 onLost 使用）。 */
+-    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, captureAp: Boolean) :
+-        ConnectivityManager.NetworkCallback(if (captureAp) FLAG_INCLUDE_LOCATION_INFO else 0) {
++    /**
++     * 当前持有的网络回调（join 时注册，供 onLost 使用）。
++     * NetworkCallback(int flags) 是 API 31 构造器：12+ 照旧按 captureAp 传 flags；Android 11 只有无参构造，
++     * 持有定位权限时 capabilities 默认就带 BSSID。两种平台回调都转发到这里的同名方法，
++     * 向 ConnectivityManager 注册/注销一律使用 [platform]。
++     */
++    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, captureAp: Boolean) {
+         var observedAp: Pair<Network, CarWifiApMemory.AccessPoint?>? = null
++
++        open fun onAvailable(network: Network) {}
++        open fun onUnavailable() {}
++        open fun onLost(network: Network) {}
++        open fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {}
++        open fun onLinkPropertiesChanged(network: Network, props: LinkProperties) {}
++
++        val platform: ConnectivityManager.NetworkCallback =
++            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
++                object : ConnectivityManager.NetworkCallback(
++                    if (captureAp) ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO else 0,
++                ) {
++                    override fun onAvailable(network: Network) = this@SpecifierCallback.onAvailable(network)
++                    override fun onUnavailable() = this@SpecifierCallback.onUnavailable()
++                    override fun onLost(network: Network) = this@SpecifierCallback.onLost(network)
++                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
++                        this@SpecifierCallback.onCapabilitiesChanged(network, caps)
++                    override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) =
++                        this@SpecifierCallback.onLinkPropertiesChanged(network, props)
++                }
++            } else {
++                object : ConnectivityManager.NetworkCallback() {
++                    override fun onAvailable(network: Network) = this@SpecifierCallback.onAvailable(network)
++                    override fun onUnavailable() = this@SpecifierCallback.onUnavailable()
++                    override fun onLost(network: Network) = this@SpecifierCallback.onLost(network)
++                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
++                        this@SpecifierCallback.onCapabilitiesChanged(network, caps)
++                    override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) =
++                        this@SpecifierCallback.onLinkPropertiesChanged(network, props)
++                }
++            }
+     }
+     private val association = WifiRequestAssociation<SpecifierCallback, Network>(initialAttempt)
+ 
+@@ -416,7 +451,7 @@ class WifiJoiner(
+                         trace.log("request_submit_start")
+                         val androidWait = (budget.deadlineMillis - SystemClock.uptimeMillis()).coerceIn(1, timeoutMs)
+                         submitting.set(true)
+-                        connectivityManager.requestNetwork(request, cb, androidWait.toInt())
++                        connectivityManager.requestNetwork(request, cb.platform, androidWait.toInt())
+                         lastFailureReason = null
+                         trace.submitted()
+                         if (budget.repeatedFullScan) trace.log("full_scan_retry=1 reason=ap_not_found remaining_ms=$androidWait")
+@@ -668,7 +703,7 @@ class WifiJoiner(
+ 
+     private fun cancelPendingRegistration(owner: SpecifierCallback? = association.owner()): Boolean {
+         val detached = owner?.let(association::cancelPending) ?: return false
+-        detached.trace.release("cancel_pending") { connectivityManager.unregisterNetworkCallback(detached) }
++        detached.trace.release("cancel_pending") { connectivityManager.unregisterNetworkCallback(detached.platform) }
+         return true
+     }
+ 
+@@ -736,7 +771,7 @@ class WifiJoiner(
+             stopSelection()
+             callback?.let {
+                 it.trace.release(if (keepConnected) "idle" else "replace_or_stop") {
+-                    connectivityManager.unregisterNetworkCallback(it)
++                    connectivityManager.unregisterNetworkCallback(it.platform)
+                 }
+             }
+             val previous = boundNetwork.getAndSet(null)
+diff --git a/app/src/main/java/io/github/hypercar/perm/AppPermissions.kt b/app/src/main/java/io/github/hypercar/perm/AppPermissions.kt
+index b8cd17b..66f345b 100644
+--- a/app/src/main/java/io/github/hypercar/perm/AppPermissions.kt
++++ b/app/src/main/java/io/github/hypercar/perm/AppPermissions.kt
+@@ -1,4 +1,4 @@
+-﻿package io.github.hypercar.perm
++package io.github.hypercar.perm
+ 
+ import android.Manifest
+ import android.app.AppOpsManager
+@@ -77,10 +77,15 @@ object AppPermissions {
+ 
+     /** 某组在**当前系统版本**下实际需要申请的运行时权限。 */
+     fun perms(group: PermGroup): Array<String> = when (group) {
++        // Android 11（API 30）没有「附近设备」运行时权限：BLUETOOTH/BLUETOOTH_ADMIN 是安装时
++        // 普通权限，扫描与 Wi-Fi specifier 走 Location 组。向 30 申请 BLUETOOTH_CONNECT 会被
++        // 系统立即判拒，权限页因此永远停在「未授权」。
+         PermGroup.Nearby -> buildList {
+-            add(Manifest.permission.BLUETOOTH_CONNECT)
+-            add(Manifest.permission.BLUETOOTH_SCAN)
+-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                add(Manifest.permission.BLUETOOTH_CONNECT)
++                add(Manifest.permission.BLUETOOTH_SCAN)
++            }
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+         }.toTypedArray()
+ 
+         PermGroup.Location -> arrayOf(
+@@ -142,6 +147,54 @@ object AppPermissions {
+     private const val KEY_PROMPTED = "onboarding_prompted"
+     private const val KEY_OPTIONAL_DISMISSED = "optional_dismissed"
+ 
++    // ------------------------------------------------------------ 分版本单项判断
++    // Android 11 上 checkSelfPermission(BLUETOOTH_CONNECT/SCAN/ADVERTISE) 恒为 DENIED
++    // （权限在 30 上不存在），直接比较会让蓝牙链路误判「缺权限」而整体放弃。
++    // 所有调用点统一走下面这些函数。
++
++    private fun granted(context: Context, permission: String): Boolean =
++        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
++
++    /** 读取已配对设备、名称/地址、RFCOMM、Profile 代理：31+ 要 BLUETOOTH_CONNECT，30 安装即有 BLUETOOTH。 */
++    fun hasBluetoothConnect(context: Context): Boolean =
++        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || granted(context, Manifest.permission.BLUETOOTH_CONNECT)
++
++    /** 经典蓝牙发现 / BLE 扫描：31+ 要 BLUETOOTH_SCAN，30 需要 ACCESS_FINE_LOCATION。 */
++    fun hasBluetoothScan(context: Context): Boolean =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            granted(context, Manifest.permission.BLUETOOTH_SCAN)
++        } else {
++            granted(context, Manifest.permission.ACCESS_FINE_LOCATION)
++        }
++
++    /** BLE 广播与可被发现：31+ 要 BLUETOOTH_ADVERTISE，30 只需安装时的 BLUETOOTH_ADMIN。 */
++    fun hasBluetoothAdvertise(context: Context): Boolean =
++        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || granted(context, Manifest.permission.BLUETOOTH_ADVERTISE)
++
++    /** Wi-Fi specifier / P2P：33+ 要 NEARBY_WIFI_DEVICES，30–32 需要 ACCESS_FINE_LOCATION。 */
++    fun hasNearbyWifi(context: Context): Boolean =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            granted(context, Manifest.permission.NEARBY_WIFI_DEVICES)
++        } else {
++            granted(context, Manifest.permission.ACCESS_FINE_LOCATION)
++        }
++
++    /** 申请蓝牙连接权限时实际要弹的列表；30 上为空（无需申请）。 */
++    fun bluetoothConnectRequest(): Array<String> =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) arrayOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyArray()
++
++    /** 申请蓝牙广播权限时实际要弹的列表；30 上为空（无需申请）。 */
++    fun bluetoothAdvertiseRequest(): Array<String> =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE) else emptyArray()
++
++    /** 申请 Wi-Fi 附近设备权限时实际要弹的列表；30–32 退回精确定位。 */
++    fun nearbyWifiRequest(): Array<String> =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
++        } else {
++            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
++        }
++
+     fun isGranted(context: Context, group: PermGroup): Boolean {
+         val list = perms(group)
+         if (list.isEmpty()) return true
+diff --git a/app/src/main/java/io/github/hypercar/session/HyperCarRepo.kt b/app/src/main/java/io/github/hypercar/session/HyperCarRepo.kt
+index b82dfd2..7fa23ad 100644
+--- a/app/src/main/java/io/github/hypercar/session/HyperCarRepo.kt
++++ b/app/src/main/java/io/github/hypercar/session/HyperCarRepo.kt
+@@ -20,9 +20,12 @@ import io.github.hypercar.headunit.HeadUnitProfiles
+ import io.github.hypercar.headunit.RemoteProfiles
+ import android.net.NetworkRequest
+ import android.net.NetworkCapabilities
++import android.os.Build
+ import android.os.ParcelFileDescriptor
+ import android.os.SystemClock
++import androidx.annotation.RequiresApi
+ import androidx.core.content.ContextCompat
++import io.github.hypercar.perm.AppPermissions
+ import io.github.hypercar.autowake.AutoStart
+ import io.github.hypercar.autowake.CarCompanionWake
+ import io.github.hypercar.bluetooth.CarProfileGuard
+@@ -598,6 +601,55 @@ object HyperCarRepo {
+     )
+     @Volatile private var wifiReconnectMonitor: WifiStandbyMonitor? = null
+     private var wifiReconnectCheck: Job? = null
++
++    /**
++     * Wi-Fi 回调的业务体。`NetworkCallback(int)` 构造器是 API 31 新增的，Android 11 上调用即
++     * NoSuchMethodError；而 Kotlin 不能在运行时选择父类构造器，所以业务体放在这里，
++     * 由 [wifiNetworkCallback] 按版本套上对应的系统回调壳。
++     */
++    private open class WifiNetworkEvents {
++        /** 实际注册给系统的回调对象；`===` 身份比较与注销都必须用它，而不是 this。 */
++        lateinit var registered: ConnectivityManager.NetworkCallback
++        open fun onAvailable(network: Network) {}
++        open fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {}
++        open fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {}
++        open fun onLost(network: Network) {}
++    }
++
++    @RequiresApi(Build.VERSION_CODES.S)
++    private class LocationInfoNetworkCallback(private val events: WifiNetworkEvents) :
++        ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
++        override fun onAvailable(network: Network) = events.onAvailable(network)
++        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
++            events.onCapabilitiesChanged(network, caps)
++        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) =
++            events.onLinkPropertiesChanged(network, properties)
++        override fun onLost(network: Network) = events.onLost(network)
++    }
++
++    private class PlainNetworkCallback(private val events: WifiNetworkEvents) : ConnectivityManager.NetworkCallback() {
++        override fun onAvailable(network: Network) = events.onAvailable(network)
++        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
++            events.onCapabilitiesChanged(network, caps)
++        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) =
++            events.onLinkPropertiesChanged(network, properties)
++        override fun onLost(network: Network) = events.onLost(network)
++    }
++
++    /**
++     * 12+ 需要 FLAG_INCLUDE_LOCATION_INFO 才在回调里给出 SSID/BSSID；Android 11 没有该构造器，
++     * 但持有精确定位权限时系统默认就附带这些字段，无参构造即等价。flag=0 与无参构造在 12+ 上相同。
++     */
++    private fun wifiNetworkCallback(events: WifiNetworkEvents, includeLocationInfo: Boolean = true): ConnectivityManager.NetworkCallback {
++        val callback = if (includeLocationInfo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            LocationInfoNetworkCallback(events)
++        } else {
++            PlainNetworkCallback(events)
++        }
++        events.registered = callback
++        return callback
++    }
++
+     private data class RecoveryApProof(val advertiser: CarPlayCtrlAdvertiser, val network: Network, val receiver: String,
+                                        val bssid: String?)
+     private data class SessionWifiObservation(val monitor: ConnectivityManager.NetworkCallback, val network: Network,
+@@ -2678,23 +2730,22 @@ object HyperCarRepo {
+                 recoveryApProof.set(RecoveryApProof(advertiser, expected, verifiedCredentialHotspot.peer, bssid))
+             }
+         }
+-        val callback = object : ConnectivityManager.NetworkCallback(
+-            if (bmwRecovery) ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO else 0,
+-        ) {
++        // 身份比较一律用 registered（真正注册给系统的回调壳），见 [WifiNetworkEvents]。
++        val events = object : WifiNetworkEvents() {
+             private var lastCapabilities: String? = null
+             private var lastLink: String? = null
+             override fun onAvailable(network: Network) {
+-                if (network == expected && sessionNetworkMonitor === this) reusedTrace?.available(network)
++                if (network == expected && sessionNetworkMonitor === registered) reusedTrace?.available(network)
+             }
+             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+-                if (network != expected || sessionNetworkMonitor !== this) return
++                if (network != expected || sessionNetworkMonitor !== registered) return
+                 val wifiInfo = if (bmwRecovery) caps.transportInfo as? android.net.wifi.WifiInfo else null
+                 if (bmwRecovery && boundNetwork == network && wifiLosses === losses) {
+                     ctrlAdvertiser?.takeIf { it.attemptId == losses.attempt }?.let { advertiser ->
+                         advertiser.observeNetworkProof(network) observe@{
+-                            if (sessionNetworkMonitor !== this || boundNetwork != network || wifiLosses !== losses ||
++                            if (sessionNetworkMonitor !== registered || boundNetwork != network || wifiLosses !== losses ||
+                                 ctrlAdvertiser !== advertiser) return@observe false
+-                            sessionWifiObservation = SessionWifiObservation(this, network, wifiInfo)
++                            sessionWifiObservation = SessionWifiObservation(registered, network, wifiInfo)
+                             val ssid = CarWifiPolicy.visibleSsid(wifiInfo?.ssid)
+                             val bssid = CarWifiApMemory.normalize(wifiInfo?.bssid)
+                             val proof = recoveryApProof.get()?.takeIf { it.advertiser === advertiser && it.network == network }
+@@ -2728,10 +2779,10 @@ object HyperCarRepo {
+                 }
+             }
+             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
+-                if (network != expected || sessionNetworkMonitor !== this) return
++                if (network != expected || sessionNetworkMonitor !== registered) return
+                 ctrlAdvertiser?.let { advertiser ->
+                     synchronized(advertiser) {
+-                        if (sessionNetworkMonitor === this && boundNetwork == network && ctrlAdvertiser === advertiser)
++                        if (sessionNetworkMonitor === registered && boundNetwork == network && ctrlAdvertiser === advertiser)
+                             advertiser.networkAddresses(network, properties.linkAddresses.map { it.address }.toSet())
+                     }
+                 }
+@@ -2741,8 +2792,8 @@ object HyperCarRepo {
+             override fun onLost(network: Network) {
+                 val observedUptime = SystemClock.uptimeMillis()
+                 val observedAt = SystemClock.elapsedRealtimeNanos()
+-                if (network != expected || sessionNetworkMonitor !== this) return
+-                val owner = this
++                if (network != expected || sessionNetworkMonitor !== registered) return
++                val owner = registered
+                 if (id85 && wifiLosses === losses) {
+                     noteBmwWifiLoss(losses.attempt, network, observedUptime,
+                         engineCallbacks.diagnosticOwner(), "session_monitor")
+@@ -2761,7 +2812,7 @@ object HyperCarRepo {
+ 
+             private fun confirmMonitorLoss(network: Network, lostSockets: SessionSocketLease<Network>?, cutoff: RfcommClose?,
+                                           confirmRequestLoss: () -> Unit) {
+-                val owner = this
++                val owner = registered
+                 if (sessionNetworkMonitor !== owner || wifiLosses !== losses) return
+                 confirmRequestLoss()
+                 recordWifiLoss(losses, network)
+@@ -2789,6 +2840,7 @@ object HyperCarRepo {
+                 }
+             }
+         }
++        val callback = wifiNetworkCallback(events, includeLocationInfo = bmwRecovery)
+         sessionNetworkMonitor = callback
+         runCatching { cm.registerNetworkCallback(NetworkRequest.Builder()
+             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback) }
+@@ -2804,7 +2856,7 @@ object HyperCarRepo {
+         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+         val signals = WifiReconnectSignals()
+         val stations = java.util.concurrent.ConcurrentHashMap<Network, android.net.wifi.WifiInfo>()
+-        val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
++        val callback = wifiNetworkCallback(object : WifiNetworkEvents() {
+             override fun onAvailable(network: Network) = signals.available(network.networkHandle)
+             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                 updateWifiStation(stations, network, caps)
+@@ -2822,7 +2874,7 @@ object HyperCarRepo {
+                     }
+                 }
+             }
+-        }
++        })
+         val monitor = WifiStandbyMonitor(callback, signals, stations)
+         runCatching {
+             cm.registerNetworkCallback(NetworkRequest.Builder()
+@@ -3099,8 +3151,8 @@ object HyperCarRepo {
+ 
+         private fun resolveTarget(wakePeer: String?, target: String? = this.target): BluetoothDevice? {
+             if (profile.allowOutboundIap2 || !(compatibility || id85 || id6 && !target.isNullOrBlank())) return null
+-            if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+-                return null
++            // Android 11 没有 BLUETOOTH_CONNECT（直接查恒为拒绝），统一走分版本判断。
++            if (!AppPermissions.hasBluetoothConnect(context)) return null
+             return runCatching {
+                 val devices = context.getSystemService(BluetoothManager::class.java).adapter.bondedDevices
+                 if (compatibilityTarget != null) {
+@@ -3152,8 +3204,7 @@ object HyperCarRepo {
+                     val peer = device ?: return@launch
+                     fun waiting() = roundWaiting() && SettingsStore.targetCarMac == target
+                     while (waiting() && !probe.finished && !probe.attempted) {
+-                        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+-                            break
++                        if (!AppPermissions.hasBluetoothConnect(context)) break
+                         if (peer.bondState != BluetoothDevice.BOND_BONDED) break
+                         val network = boundNetwork
+                         val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
+@@ -3182,7 +3233,7 @@ object HyperCarRepo {
+                     val currentProbe = probes.select(selected.generation) ?: return
+                     val address = selected.target
+                     if (address != null && !currentProbe.finished && !currentProbe.attempted &&
+-                        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
++                        AppPermissions.hasBluetoothConnect(context)) {
+                         val peer = knownPeer?.takeIf { it.first == selected.generation &&
+                             it.second.bondState == BluetoothDevice.BOND_BONDED }?.second
+                             ?: resolveTarget(wakePeer = null, target = address)?.also {
+@@ -3251,8 +3302,7 @@ object HyperCarRepo {
+                 return
+             }
+         }
+-        val bluetoothPermission = context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
+-            android.content.pm.PackageManager.PERMISSION_GRANTED
++        val bluetoothPermission = AppPermissions.hasBluetoothConnect(context)
+         val dependencies = ConnectionPreflight.State(
+             bluetoothEnabled = runCatching { context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled }.getOrNull(),
+             bluetoothPermission = bluetoothPermission,
+@@ -4908,7 +4958,7 @@ object HyperCarRepo {
+         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED ||
+             context.getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled != true) return absent
+         val ssid = kotlinx.coroutines.CompletableDeferred<String?>()
+-        val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
++        val callback = wifiNetworkCallback(object : WifiNetworkEvents() {
+             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                 if (network != candidate || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                     caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+@@ -4920,7 +4970,7 @@ object HyperCarRepo {
+             override fun onLost(network: Network) {
+                 if (network == candidate) ssid.complete(null)
+             }
+-        }
++        })
+         val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+         if (runCatching { cm.registerNetworkCallback(request, callback) }.isFailure) return absent
+         val observed = try {
+@@ -7064,7 +7114,7 @@ object HyperCarRepo {
+         }
+         val cm = context.getSystemService(ConnectivityManager::class.java)
+         val fastWatch = if (bmwRecovery && cm != null) {
+-            val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
++            val callback = wifiNetworkCallback(object : WifiNetworkEvents() {
+                 private fun wake(network: Network) {
+                     if (sessionLive.get() && connectionAttemptId == diagnosticId &&
+                         ctrlAdvertiser === advertiser && boundNetwork.let { it == null || it == network }) networkWake.trySend(Unit)
+@@ -7079,7 +7129,7 @@ object HyperCarRepo {
+                     wake(network)
+                 }
+                 override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) = wake(network)
+-            }
++            })
+             runCatching {
+                 cm.registerNetworkCallback(NetworkRequest.Builder()
+                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback)
+diff --git a/app/src/main/java/io/github/hypercar/spike/PlaybackAudioContext.java b/app/src/main/java/io/github/hypercar/spike/PlaybackAudioContext.java
+index 743c914..4cb8d45 100644
+--- a/app/src/main/java/io/github/hypercar/spike/PlaybackAudioContext.java
++++ b/app/src/main/java/io/github/hypercar/spike/PlaybackAudioContext.java
+@@ -3,6 +3,9 @@ package io.github.hypercar.spike;
+ import android.content.AttributionSource;
+ import android.content.Context;
+ import android.content.ContextWrapper;
++import android.os.Build;
++
++import androidx.annotation.RequiresApi;
+ 
+ /** AudioRecord is created in the shell UserService, not with the application's UID. */
+ public final class PlaybackAudioContext extends ContextWrapper {
+@@ -10,6 +13,8 @@ public final class PlaybackAudioContext extends ContextWrapper {
+     @Override public String getPackageName() { return "com.android.shell"; }
+     @Override public String getOpPackageName() { return "com.android.shell"; }
+     @Override public Context getApplicationContext() { return this; }
++    // AttributionSource 是 API 31 才有的类型；API 30 框架不会调用这个覆盖方法。
++    @RequiresApi(Build.VERSION_CODES.S)
+     @Override public AttributionSource getAttributionSource() {
+         return new AttributionSource.Builder(android.os.Process.myUid())
+                 .setPackageName("com.android.shell").build();
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellBluetoothDiscovery.kt b/app/src/main/java/io/github/hypercar/spike/ShellBluetoothDiscovery.kt
+index 3896664..115774b 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellBluetoothDiscovery.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellBluetoothDiscovery.kt
+@@ -4,9 +4,11 @@ import android.bluetooth.BluetoothAdapter
+ import android.content.AttributionSource
+ import android.content.Context
+ import android.content.ContextWrapper
++import android.os.Build
+ import android.os.IBinder
+ import android.os.Process
+ import android.util.Log
++import androidx.annotation.RequiresApi
+ import io.github.hypercar.bluetooth.DiscoverabilityLease
+ import java.time.Duration
+ import java.io.BufferedReader
+@@ -101,29 +103,43 @@ internal class ShellBluetoothDiscovery {
+     internal class AdapterPort(context: Context?) : DiscoverabilityLease.Port {
+         private val adapter: BluetoothAdapter
+         init {
+-            // Headless shell 不一定初始化蓝牙模块；否则 getDefaultAdapter 会静默返回 null。
+-            val init = Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
+-            synchronized(ShellBluetoothDiscovery::class.java) {
+-                if (init.getMethod("getBluetoothServiceManager").invoke(null) == null) {
+-                    val service = Class.forName("android.os.BluetoothServiceManager")
+-                    init.getMethod("setBluetoothServiceManager", service).invoke(null, service.getConstructor().newInstance())
++            adapter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) attributedAdapter(context)
++                else legacyAdapter()
++            check(adapter.isEnabled) { "蓝牙未开启" }
++        }
++
++        private companion object {
++            // API 30 没有 AttributionSource / BluetoothFrameworkInitializer。Android 11 的
++            // getDefaultAdapter 直接向 ServiceManager 取 bluetooth_manager，headless shell 可用，
++            // 调用身份即本进程的 shell UID。
++            @Suppress("DEPRECATION")
++            fun legacyAdapter(): BluetoothAdapter = BluetoothAdapter.getDefaultAdapter() ?: error("蓝牙适配器不可用")
++
++            @RequiresApi(Build.VERSION_CODES.S)
++            fun attributedAdapter(context: Context?): BluetoothAdapter {
++                // Headless shell 不一定初始化蓝牙模块；否则 getDefaultAdapter 会静默返回 null。
++                val init = Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
++                synchronized(ShellBluetoothDiscovery::class.java) {
++                    if (init.getMethod("getBluetoothServiceManager").invoke(null) == null) {
++                        val service = Class.forName("android.os.BluetoothServiceManager")
++                        init.getMethod("setBluetoothServiceManager", service).invoke(null, service.getConstructor().newInstance())
++                    }
+                 }
++                val attribution = AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build()
++                val create = BluetoothAdapter::class.java.declaredMethods.firstOrNull {
++                    it.name == "createAdapter" && it.parameterTypes.size == 1 &&
++                        (it.parameterTypes[0] == Context::class.java || it.parameterTypes[0] == AttributionSource::class.java)
++                } ?: error("系统未提供适配的蓝牙入口")
++                create.isAccessible = true
++                val argument = if (create.parameterTypes[0] == Context::class.java) {
++                    object : ContextWrapper(context ?: error("缺少 shell Context")) {
++                        override fun getPackageName() = "com.android.shell"
++                        override fun getOpPackageName() = "com.android.shell"
++                        override fun getAttributionSource() = attribution
++                    }
++                } else attribution
++                return create.invoke(null, argument) as? BluetoothAdapter ?: error("蓝牙适配器不可用")
+             }
+-            val attribution = AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build()
+-            val create = BluetoothAdapter::class.java.declaredMethods.firstOrNull {
+-                it.name == "createAdapter" && it.parameterTypes.size == 1 &&
+-                    (it.parameterTypes[0] == Context::class.java || it.parameterTypes[0] == AttributionSource::class.java)
+-            } ?: error("系统未提供适配的蓝牙入口")
+-            create.isAccessible = true
+-            val argument = if (create.parameterTypes[0] == Context::class.java) {
+-                object : ContextWrapper(context ?: error("缺少 shell Context")) {
+-                    override fun getPackageName() = "com.android.shell"
+-                    override fun getOpPackageName() = "com.android.shell"
+-                    override fun getAttributionSource() = attribution
+-                }
+-            } else attribution
+-            adapter = create.invoke(null, argument) as? BluetoothAdapter ?: error("蓝牙适配器不可用")
+-            check(adapter.isEnabled) { "蓝牙未开启" }
+         }
+ 
+         // Executed in the Shizuku UserService with shell UID, not the application process.
+@@ -141,6 +157,12 @@ internal class ShellBluetoothDiscovery {
+             return when (result) { is Duration -> result.seconds; is Number -> result.toLong(); else -> error("无法读取蓝牙超时") }
+         }
+         override fun setTimeoutSeconds(seconds: Long) {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
++                // API 30 只有隐藏的 setDiscoverableTimeout(int)（返回 void）；Duration 版本是 API 33。
++                val legacy = BluetoothAdapter::class.java.getMethod("setDiscoverableTimeout", Int::class.javaPrimitiveType)
++                checked(legacy.invoke(adapter, seconds.toInt()))
++                return
++            }
+             val method = BluetoothAdapter::class.java.methods.firstOrNull {
+                 it.name == "setDiscoverableTimeout" && it.parameterTypes.contentEquals(arrayOf(Duration::class.java))
+             } ?: error("系统不支持有界可发现超时")
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellCallAudio.kt b/app/src/main/java/io/github/hypercar/spike/ShellCallAudio.kt
+index d1bed9f..e98db40 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellCallAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellCallAudio.kt
+@@ -999,9 +999,13 @@ internal class ShellCallAudio(
+             val journalOwner = Any()
+             val endpoint = ShellCallEndpoint(callIdentity, callId, lifetime, ::ensureOutputWatchdog)
+             val outputMute = LocalCallMute({ System.nanoTime() / 1_000_000 }, {
+-                val device = manager.communicationDevice?.type
+-                manager.mode == AudioManager.MODE_IN_CALL &&
+-                    (device == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || device == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
++                // getCommunicationDevice 是 API 31。API 30 也没有 PSTN 通话音频拦截，open() 在
++                // isPstnCallAudioInterceptable 处已失败；这里按“不在听筒/扬声器”处理，不做本地静音。
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    val device = manager.communicationDevice?.type
++                    manager.mode == AudioManager.MODE_IN_CALL &&
++                        (device == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || device == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
++                } else false
+             }, { manager.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, { setHandsetMute(manager, it) },
+                 { trace("$it token=$token offer=$offer") }, { state ->
+                     persistLocalMute(journalOwner, localRecoveryScope, callId, telecomPid, state)
+@@ -1101,7 +1105,10 @@ internal class ShellCallAudio(
+             return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
+         }
+         val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER, Build.DEVICE, Build.VERSION.SDK_INT)
+-        val startThresholdFrames = if (prefillBeforePlay) active.track.startThresholdInFrames else null
++        // getStartThresholdInFrames 是 API 31；预填只在 SDK 36 机型启用，显式守卫供 lint 识别。
++        val startThresholdFrames = if (prefillBeforePlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            active.track.startThresholdInFrames
++        } else null
+         val bufferFrames = if (prefillBeforePlay) active.track.bufferSizeInFrames else null
+         val prefillSilence = if (startThresholdFrames != null && bufferFrames != null) {
+             ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellCallStateMonitor.kt b/app/src/main/java/io/github/hypercar/spike/ShellCallStateMonitor.kt
+index c13296f..cbb9dcc 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellCallStateMonitor.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellCallStateMonitor.kt
+@@ -1,6 +1,8 @@
+ package io.github.hypercar.spike
+ 
++import android.os.Build
+ import android.util.Log
++import androidx.annotation.RequiresApi
+ import java.util.concurrent.Executors
+ import java.util.concurrent.TimeUnit
+ 
+@@ -18,24 +20,32 @@ internal class ShellCallStateMonitor(
+ 
+     init {
+         worker.execute {
+-            var stage = "registry_lookup"
+-            runCatching {
+-                registry = ShellTelephonyRegistry()
+-                stage = "registry_death_watch"
+-                registry.linkToDeath {
+-                    identity.beginTracking()
+-                    trace("precise registry=lost")
+-                    Log.w("HyperCar", "CALL-AUDIO: precise call state service lost")
+-                }
+-                stage = "watch_subscriptions"
+-                subscriptionsListener = registry.watchSubscriptions(::subscriptionsChanged)
+-                trace("precise registry=ready subscription_listener=registered")
+-                // Some devices defer the first subscription notification until a SIM update.
+-                subscriptionsChanged()
+-            }.onFailure { logUnavailable(stage, it) }
++            // 精确通话状态依赖 API 31 的 TelephonyCallback 事件和 listenWithEventList；API 30 上
++            // 原先也在 registry_lookup 失败，这里显式跳过并保留同样的“不可用”诊断。
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) startRegistry()
++            else logUnavailable("registry_lookup", UnsupportedOperationException("API ${Build.VERSION.SDK_INT}"))
+         }
+     }
+ 
++    @RequiresApi(Build.VERSION_CODES.S)
++    private fun startRegistry() {
++        var stage = "registry_lookup"
++        runCatching {
++            registry = ShellTelephonyRegistry()
++            stage = "registry_death_watch"
++            registry.linkToDeath {
++                identity.beginTracking()
++                trace("precise registry=lost")
++                Log.w("HyperCar", "CALL-AUDIO: precise call state service lost")
++            }
++            stage = "watch_subscriptions"
++            subscriptionsListener = registry.watchSubscriptions(::subscriptionsChanged)
++            trace("precise registry=ready subscription_listener=registered")
++            // Some devices defer the first subscription notification until a SIM update.
++            subscriptionsChanged()
++        }.onFailure { logUnavailable(stage, it) }
++    }
++
+     private fun subscriptionsChanged() {
+         // The Binder callback revokes immediately; reconciling registrations can require IPC.
+         val generation = identity.beginTracking()
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellCarWifi.kt b/app/src/main/java/io/github/hypercar/spike/ShellCarWifi.kt
+index a84b57b..f01460c 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellCarWifi.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellCarWifi.kt
+@@ -7,7 +7,9 @@ import android.content.AttributionSource
+ import android.net.ConnectivityManager
+ import android.net.wifi.SupplicantState
+ import android.net.wifi.WifiManager
++import android.os.Build
+ import android.os.Looper
++import androidx.annotation.RequiresApi
+ import io.github.hypercar.net.CarWifiPolicy
+ 
+ /** Shell-attributed managers used by the app-owned, reversible Wi-Fi selection lease. */
+@@ -41,6 +43,8 @@ object ShellCarWifi {
+             override fun getPackageName() = "com.android.shell"
+             override fun getOpPackageName() = "com.android.shell"
+             override fun getApplicationContext(): Context = this
++            // API 31 才有 AttributionSource；API 30 框架不会调用此覆盖，沿用上面的 opPackageName。
++            @RequiresApi(Build.VERSION_CODES.S)
+             override fun getAttributionSource(): AttributionSource = AttributionSource.Builder(android.os.Process.myUid())
+                 .setPackageName("com.android.shell").build()
+             override fun createDeviceContext(deviceId: Int): Context = this
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt b/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
+index c55f582..9826e6a 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellPlaybackAudio.kt
+@@ -5,6 +5,7 @@ import android.media.AudioFormat
+ import android.media.AudioRecord
+ import android.media.AudioManager
+ import android.media.AudioTimestamp
++import android.os.Build
+ import android.os.IBinder
+ import android.os.ParcelFileDescriptor
+ import java.io.OutputStream
+@@ -115,8 +116,12 @@ class ShellPlaybackAudio {
+             fun createRecord(): AudioRecord {
+                 val builder = AudioRecord.Builder().setAudioSource(8).setAudioFormat(format)
+                     .setBufferSizeInBytes(38400)
+-                AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
+-                    .invoke(builder, PlaybackAudioContext(context))
++                // AudioRecord.Builder.setContext 是 API 31；API 30 没有该方法，反射会抛
++                // NoSuchMethodException 让整个采集失败。30 上由框架按进程默认身份建录音。
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java)
++                        .invoke(builder, PlaybackAudioContext(context))
++                }
+                 return builder.build()
+             }
+             val record = createRecord()
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellTelephonyRegistry.java b/app/src/main/java/io/github/hypercar/spike/ShellTelephonyRegistry.java
+index 5ebf365..ce00840 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellTelephonyRegistry.java
++++ b/app/src/main/java/io/github/hypercar/spike/ShellTelephonyRegistry.java
+@@ -2,6 +2,7 @@ package io.github.hypercar.spike;
+ 
+ import android.annotation.SuppressLint;
+ import android.os.Binder;
++import android.os.Build;
+ import android.os.IBinder;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+@@ -11,6 +12,8 @@ import android.telephony.SubscriptionManager;
+ import android.telephony.TelephonyCallback;
+ import android.util.Log;
+ 
++import androidx.annotation.RequiresApi;
++
+ import java.lang.reflect.Method;
+ import java.util.LinkedHashSet;
+ import java.util.Objects;
+@@ -44,6 +47,8 @@ final class ShellTelephonyRegistry {
+         void onState(int ringing, int foreground, int background);
+     }
+ 
++    // TelephonyCallback 和 listenWithEventList 都是 API 31 起才有；调用方在 API 30 不构造本类。
++    @RequiresApi(Build.VERSION_CODES.S)
+     ShellTelephonyRegistry() throws Exception {
+         Method getService = Class.forName("android.os.ServiceManager").getMethod("getService", String.class);
+         binder = Objects.requireNonNull((IBinder) getService.invoke(null, "telephony.registry"));
+diff --git a/app/src/main/java/io/github/hypercar/spike/ShellWifiSelection.kt b/app/src/main/java/io/github/hypercar/spike/ShellWifiSelection.kt
+index 13eae94..24dd459 100644
+--- a/app/src/main/java/io/github/hypercar/spike/ShellWifiSelection.kt
++++ b/app/src/main/java/io/github/hypercar/spike/ShellWifiSelection.kt
+@@ -95,7 +95,10 @@ internal class ShellWifiSelection {
+                         try {
+                             val since = android.os.SystemClock.elapsedRealtime()
+                             val recovered = recovery.recover(ssid,
+-                                concurrentSta = runCatching { wifi.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull(),
++                                // API 31 才有该查询；API 30 保持与原 runCatching 失败时相同的 null（不做 handoff）。
++                                concurrentSta = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
++                                    runCatching { wifi.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
++                                } else null,
+                                 owned = { lease?.token == token && !selected && selection != null && activeRequestOwned(uid, ssid) },
+                                 current = {
+                                     val info = wifi.connectionInfo
+diff --git a/app/src/main/java/io/github/hypercar/spike/SpikeCaster.kt b/app/src/main/java/io/github/hypercar/spike/SpikeCaster.kt
+index 1a84076..a58492b 100644
+--- a/app/src/main/java/io/github/hypercar/spike/SpikeCaster.kt
++++ b/app/src/main/java/io/github/hypercar/spike/SpikeCaster.kt
+@@ -254,11 +254,16 @@ class SpikeCaster(
+             // 把编码器输入面的帧率钉到配置值：设备/虚拟屏是 90Hz 时 Compose 会按 90 出帧，
+             // 不钉要么被发送端丢帧成 45fps 抖动，要么 90~110fps 压垮 AirPlay 接收端。
+             runCatching {
+-                surface.setFrameRate(
+-                    fps.toFloat(),
+-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+-                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+-                )
++                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
++                    surface.setFrameRate(
++                        fps.toFloat(),
++                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
++                        Surface.CHANGE_FRAME_RATE_ALWAYS,
++                    )
++                } else {
++                    // API 30 只有两参数版本（默认仅无缝切换），CHANGE_FRAME_RATE_ALWAYS 是 API 31。
++                    surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
++                }
+             }
+             val ht = HandlerThread("hypercar-spike-enc")
+             thread = ht
+diff --git a/app/src/main/java/io/github/hypercar/ui/MainActivity.kt b/app/src/main/java/io/github/hypercar/ui/MainActivity.kt
+index 8ef65bd..31e4ef7 100644
+--- a/app/src/main/java/io/github/hypercar/ui/MainActivity.kt
++++ b/app/src/main/java/io/github/hypercar/ui/MainActivity.kt
+@@ -1,4 +1,4 @@
+-﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
++@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
+ package io.github.hypercar.ui
+ 
+ import androidx.compose.ui.platform.LocalConfiguration
+@@ -7,7 +7,6 @@ import androidx.compose.ui.res.stringResource
+ import android.Manifest
+ import android.bluetooth.BluetoothAdapter
+ import android.content.Intent
+-import android.content.pm.PackageManager
+ import android.net.Uri
+ import android.os.Bundle
+ import androidx.activity.ComponentActivity
+@@ -181,7 +180,8 @@ class MainActivity : ComponentActivity() {
+                 pendingDiscoverability != null || !stillWaiting() || !state.takeOwnership()) return@withContext
+             val request = DiscoverabilityRequest(stillWaiting, state)
+             pendingDiscoverability = request
+-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED) {
++            // Android 11 没有 BLUETOOTH_ADVERTISE（30 上恒判拒），可发现确认只需安装时的 BLUETOOTH_ADMIN。
++            if (AppPermissions.hasBluetoothAdvertise(this@MainActivity)) {
+                 launchDiscoverability(request)
+             } else {
+                 runCatching {
+diff --git a/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt b/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt
+index ea35064..6bed55a 100644
+--- a/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt
++++ b/app/src/main/java/io/github/hypercar/ui/screens/SettingsScreen.kt
+@@ -66,8 +66,6 @@ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.input.pointer.pointerInput
+ import android.Manifest
+ import android.bluetooth.BluetoothAdapter
+-import android.content.pm.PackageManager
+-import androidx.core.content.ContextCompat
+ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.text.font.FontFamily
+ import androidx.compose.ui.text.input.KeyboardType
+@@ -808,12 +806,10 @@ private fun TargetCarSection() {
+     }
+     // 已配对设备（下拉候选）。BLUETOOTH_CONNECT 未授予时给空表，
+     // 保留未指定目标和历史记录，不执行主动扫描。
++    // Android 11 没有 BLUETOOTH_CONNECT（直接检查恒为拒绝），读配对列表只需安装时的 BLUETOOTH。
+     val bonded = remember(expanded) {
+         runCatching {
+-            val granted = ContextCompat.checkSelfPermission(
+-                context,
+-                Manifest.permission.BLUETOOTH_CONNECT,
+-            ) == PackageManager.PERMISSION_GRANTED
++            val granted = AppPermissions.hasBluetoothConnect(context)
+             if (!granted) {
+                 emptyList<PairedReceiver>()
+             } else {
+diff --git a/app/src/main/java/io/github/hypercar/ui/screens/YadeaHomeScreen.kt b/app/src/main/java/io/github/hypercar/ui/screens/YadeaHomeScreen.kt
+index 6e82c6e..b4f009e 100644
+--- a/app/src/main/java/io/github/hypercar/ui/screens/YadeaHomeScreen.kt
++++ b/app/src/main/java/io/github/hypercar/ui/screens/YadeaHomeScreen.kt
+@@ -309,7 +309,7 @@ private fun P2pScanDialog(
+                 InstrumentNameFilter(filterNames, enabled = !selecting)
+                 if (!allowAutomaticMatch) Text(stringResource(R.string.phone_yadea_match_failed))
+                 VehicleForMatching(vehicle, bluetoothGranted, enabled = !selecting) {
+-                    bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
++                    requestBluetoothConnect({ bluetoothLauncher.launch(it) }) { bluetoothGranted = hasBluetoothConnect(context) }
+                 }
+                 val errorText = when (val issue = error) {
+                     ScanError.Permission -> stringResource(R.string.phone_dashboard_scan_permission)
+@@ -461,7 +461,10 @@ private fun ApConnectionDialog(
+                 InstrumentNameFilter(filterNames, enabled = pending == null)
+                 if (!allowAutomaticMatch) Text(stringResource(R.string.phone_yadea_match_failed))
+                 VehicleForMatching(vehicle, bluetoothGranted, enabled = pending == null) {
+-                    bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
++                    requestBluetoothConnect({ bluetoothLauncher.launch(it) }) {
++                        bluetoothGranted = hasBluetoothConnect(context)
++                        bonded = YadeaAp.bondedDevices(context)
++                    }
+                 }
+                 connectionError?.let {
+                     Text(it.localizedStatus(), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+@@ -543,8 +546,14 @@ private fun connectedYadeaVehicle(bluetoothGranted: Boolean): YadeaBleDevice? {
+     return vehicle
+ }
+ 
+-private fun hasBluetoothConnect(context: android.content.Context): Boolean =
+-    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
++// Android 11 没有 BLUETOOTH_CONNECT（30 上恒判拒），读取已配对设备只需安装时的 BLUETOOTH。
++private fun hasBluetoothConnect(context: android.content.Context): Boolean = AppPermissions.hasBluetoothConnect(context)
++
++/** 30 上无需申请：直接按已授予刷新，避免申请不存在的权限后立刻被拒、按钮无反应。 */
++private fun requestBluetoothConnect(launch: (String) -> Unit, granted: () -> Unit) {
++    val permission = AppPermissions.bluetoothConnectRequest().firstOrNull()
++    if (permission != null) launch(permission) else granted()
++}
+ 
+ @Composable
+ private fun VehicleForMatching(
+diff --git a/app/src/main/java/io/github/hypercar/yadea/YadeaAp.kt b/app/src/main/java/io/github/hypercar/yadea/YadeaAp.kt
+index cec2b46..3e22909 100644
+--- a/app/src/main/java/io/github/hypercar/yadea/YadeaAp.kt
++++ b/app/src/main/java/io/github/hypercar/yadea/YadeaAp.kt
+@@ -20,6 +20,7 @@ import android.net.wifi.WifiNetworkSpecifier
+ import android.os.Build
+ import android.util.Log
+ import io.github.hypercar.bluetooth.BtProfiles
++import io.github.hypercar.perm.AppPermissions
+ import io.github.hypercar.settings.SettingsStore
+ import java.io.Closeable
+ import java.io.IOException
+@@ -104,9 +105,8 @@ internal object YadeaAp {
+ 
+     @SuppressLint("MissingPermission")
+     fun bondedDevices(context: Context): List<YadeaBleDevice> {
+-        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+-            PackageManager.PERMISSION_GRANTED
+-        ) return emptyList()
++        // Android 11 没有 BLUETOOTH_CONNECT（恒判拒），读取已配对设备只需安装时的 BLUETOOTH。
++        if (!AppPermissions.hasBluetoothConnect(context)) return emptyList()
+         val adapter = BluetoothAdapter.getDefaultAdapter() ?: return emptyList()
+         val bonded = try {
+             adapter.bondedDevices ?: return emptyList()
+diff --git a/app/src/main/java/io/github/hypercar/yadea/YadeaAudio.kt b/app/src/main/java/io/github/hypercar/yadea/YadeaAudio.kt
+index fb52c7f..41d4d0e 100644
+--- a/app/src/main/java/io/github/hypercar/yadea/YadeaAudio.kt
++++ b/app/src/main/java/io/github/hypercar/yadea/YadeaAudio.kt
+@@ -11,6 +11,7 @@ import android.media.AudioFormat
+ import android.media.AudioManager
+ import android.media.AudioRouting
+ import android.media.AudioTrack
++import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.SystemClock
+@@ -341,7 +342,8 @@ internal class YadeaAudio(context: Context, onRoute: (YadeaRouteText) -> Unit) :
+             .build()
+         try {
+             check(output.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack initialization failed" }
+-            output.setStartThresholdInFrames(1)
++            // setStartThresholdInFrames 为 API 31；Android 11 保留默认起播门限（首次填满缓冲后起播）。
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) output.setStartThresholdInFrames(1)
+             output.addOnRoutingChangedListener(routingListener, mainHandler)
+             return output
+         } catch (error: RuntimeException) {
+-- 
+2.36.0.windows.1
+
