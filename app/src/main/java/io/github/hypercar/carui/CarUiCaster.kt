@@ -54,6 +54,9 @@ object CarUiCaster {
     private var height = 720
     @Volatile var plan = io.github.hypercar.settings.VideoEncodingPlan.fit(2560, 744)
         private set
+    /** 当前首页编码器采用的码率上限（kbps，0=自动）；地图编码器沿用它，保证两路一致。 */
+    @Volatile var bitrateCapKbps = 0
+        private set
     val DPI: Int get() = plan.densityDpi
 
     private val main = Handler(Looper.getMainLooper())
@@ -517,9 +520,11 @@ object CarUiCaster {
         val configuredFps = SettingsStore.videoFps
         val requested = SettingsStore.encodingPlan
         val limited = SettingsStore.receiverMaxFps != null
+        // 码率上限改动同帧率一样：在下一次 startLocked（重连/引擎重绑）时走同一条重建路径。
+        val bitrateCap = SettingsStore.videoBitrateKbps
         if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
-                caster?.receiverRateLimited != limited)) {
-            HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps}")
+                caster?.receiverRateLimited != limited || bitrateCapKbps != bitrateCap)) {
+            HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps} bitrate_cap_kbps=$bitrateCap")
             // The encoder changes, but playback capture and its mix fallback still belong to this session.
             stopLocked(keepAudio = true)
         }
@@ -538,6 +543,7 @@ object CarUiCaster {
                 }
             }
             if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
+            if (independentFrameSink == null) ProjectionKeepAwake.projectionStarted(context)
             scope.launch {
                 kotlinx.coroutines.delay(900)
                 MapController.refreshVideoSize(home, engineToken, current)
@@ -550,7 +556,7 @@ object CarUiCaster {
         for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
-                bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
+                bitrate = candidate.cappedBitrate(bitrateCap), tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
                 independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
                 encoderMode = mode, engineToken = engineToken)
             try {
@@ -564,6 +570,7 @@ object CarUiCaster {
             caster = next
             realtimeGuaranteed = support == HardwareVideoSupport.GUARANTEED
             plan = candidate
+            bitrateCapKbps = bitrateCap
             width = candidate.width
             height = candidate.height
             break
@@ -571,7 +578,7 @@ object CarUiCaster {
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
         val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
-        HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
+        HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} bitrate_kbps=${plan.cappedBitrate(bitrateCapKbps) / 1000} bitrate_cap_kbps=$bitrateCapKbps dpi=$DPI $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
             caster = null
@@ -620,6 +627,9 @@ object CarUiCaster {
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         running = true
         if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
+        // 必须在采音启动返回之后：Android 11 采音要临时拉起 shell 的 HeapDumpActivity 取得前台身份，
+        // 遮罩不能抢在这一步之前出现。
+        if (independentFrameSink == null) ProjectionKeepAwake.projectionStarted(context)
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
             kotlinx.coroutines.delay(900)
@@ -886,6 +896,8 @@ object CarUiCaster {
 
         release("wake lock") { cpuLock?.takeIf { it.isHeld }?.release() }
         cpuLock = null
+        // 恢复/重建编码器也会走到这里；ProjectionKeepAwake 内部有宽限期，重新启动则不打断遮罩。
+        release("keep awake") { ProjectionKeepAwake.projectionStopped() }
         HyperCarRepo.log("CARUI: 投屏已停止（地图任务与导航保留，首页显示/编码器已释放）")
     }
 

@@ -282,7 +282,8 @@ object MapController {
         val provider = MapApps.selected(ctx) ?: return ctx.getString(R.string.car_map_install)
 
         val plan = CarUiCaster.plan
-        val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+        // 码率上限沿用首页编码器建立时的取值（0=自动），两路编码器保持一致。
+        val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.cappedBitrate(CarUiCaster.bitrateCapKbps), tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
             independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
             encoderMode = home.encoderMode, engineToken = home.videoEngineToken)
         mapCaster = c

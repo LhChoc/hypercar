@@ -341,6 +341,10 @@
     <string name="phone_hevc_fallback_hint">"HEVC 需要车机和手机支持；CarWith 可硬件转码并铺满车机主屏，不可用时回退 H.264。"</string>
     <string name="phone_frame_rate">"帧率"</string>
     <string name="phone_frame_rate_hint">"所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。"</string>
+    <string name="phone_video_fps_old_phone_hint">"老款手机建议选 30 fps：渲染和编码负载约减半，音频和触控更稳定。下次连接生效。"</string>
+    <string name="phone_video_bitrate_next_connection">"视频码率上限（下次连接生效）"</string>
+    <string name="phone_video_bitrate_auto">"自动"</string>
+    <string name="phone_video_bitrate_hint">"自动沿用内置码率（最高 8 Mbps）。调低上限可减轻老款手机的编码和 Wi-Fi 负担，快速变化的画面细节会略有损失。"</string>
     <string name="phone_auto_connect_setting">"上车自动连接"</string>
     <string name="phone_auto_connect_ready">"启动条件已满足，可开启待机监听与自动重连"</string>
     <string name="phone_compatibility_caff">"主动尝试 iAP2（兼容）"</string>
@@ -447,4 +451,9 @@
     <string name="phone_show_developer_menu">显示开发者菜单</string>
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
     <string name="phone_no_developer_options">暂无开发者选项</string>
+    <string name="phone_keep_awake_setting">"投屏时保持亮屏并纯黑遮罩"</string>
+    <string name="phone_keep_awake_hint">"仅自绘界面：投屏期间保持手机亮屏不锁屏，采音就绪后自动显示纯黑遮罩，车机地图持续渲染。请勿按电源键。Android 11 建议开启"</string>
+    <string name="phone_keep_awake_open">"立即纯黑遮罩"</string>
+    <string name="phone_blackout_exit_hint">"双击退出 · 车机投屏继续运行"</string>
+    <string name="phone_blackout_notification_action">"纯黑遮罩"</string>
 </resources>

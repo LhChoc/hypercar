@@ -341,6 +341,10 @@
     <string name="phone_hevc_fallback_hint">"HEVC requires support on both devices. CarWith can use hardware transcoding to fill the main screen and falls back to H.264 when needed."</string>
     <string name="phone_frame_rate">"Frame rate"</string>
     <string name="phone_frame_rate_hint">"The selected frame rate is a target. A lower limit reported by the head unit takes priority."</string>
+    <string name="phone_video_fps_old_phone_hint">"On older phones, 30 fps is recommended: it roughly halves rendering and encoding load and keeps audio and touch responsive. Applies at the next connection."</string>
+    <string name="phone_video_bitrate_next_connection">"Video bitrate limit (next connection)"</string>
+    <string name="phone_video_bitrate_auto">"Auto"</string>
+    <string name="phone_video_bitrate_hint">"Auto keeps the built-in bitrate (up to 8 Mbps). A lower limit reduces encoder and Wi-Fi load on older phones, at the cost of some detail during fast motion."</string>
     <string name="phone_auto_connect_setting">"Auto-connect when entering the car"</string>
     <string name="phone_auto_connect_ready">"Ready to listen in standby and reconnect automatically"</string>
     <string name="phone_compatibility_caff">"Try outbound iAP2 (compatibility)"</string>
@@ -447,4 +451,9 @@
     <string name="phone_show_developer_menu">Show developer menu</string>
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
     <string name="phone_no_developer_options">No developer options available</string>
+    <string name="phone_keep_awake_setting">"Keep phone awake with black screen while projecting"</string>
+    <string name="phone_keep_awake_hint">"Self-drawn UI only. Keeps the phone screen on and unlocked, and shows a pure black overlay after audio starts, so the car map keeps rendering. Do not press the power button. Recommended on Android 11."</string>
+    <string name="phone_keep_awake_open">"Black screen now"</string>
+    <string name="phone_blackout_exit_hint">"Double-tap to exit · car projection keeps running"</string>
+    <string name="phone_blackout_notification_action">"Black screen"</string>
 </resources>

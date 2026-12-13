@@ -225,6 +225,7 @@ fun SettingsScreen(
                         AudioSection()
                         ResolutionSection()
                         ScreenResourceSection()
+                        KeepAwakeSection()
                     }
                     SettingsPage.Permissions -> {
                         PermissionSettingsSection()
@@ -1133,6 +1134,7 @@ private fun ResolutionSection() {
     var widthText by rememberSaveable { mutableStateOf(SettingsStore.videoWidth.toString()) }
     var heightText by rememberSaveable { mutableStateOf(SettingsStore.videoHeight.toString()) }
     var fps by rememberSaveable { mutableStateOf(SettingsStore.videoFps) }
+    var bitrateKbps by rememberSaveable { mutableStateOf(SettingsStore.videoBitrateKbps) }
     var videoCodec by rememberSaveable { mutableStateOf(SettingsStore.videoCodec) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = stringResource(R.string.phone_resolution_and_frame_rate))
@@ -1190,6 +1192,20 @@ private fun ResolutionSection() {
                 SettingsStore.videoFps = selected
             }
             Spacer(modifier = Modifier.height(12.dp))
+            // 码率上限：0=自动（原公式）；其它档只压低首页/地图编码器码率，下次连接生效。
+            Text(stringResource(R.string.phone_video_bitrate_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            val autoBitrateLabel = stringResource(R.string.phone_video_bitrate_auto)
+            AdaptiveChoiceGroup(
+                options = io.github.hypercar.settings.VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS.map {
+                    it to if (it == 0) autoBitrateLabel else "${it / 1000} Mbps"
+                },
+                selected = bitrateKbps,
+                onSelect = { bitrateKbps = it; SettingsStore.videoBitrateKbps = it },
+                labelStyle = MaterialTheme.typography.labelMedium,
+            )
+            Text(stringResource(R.string.phone_video_bitrate_hint),
+                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Spacer(modifier = Modifier.height(12.dp))
             Text(stringResource(R.string.phone_video_codec_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             AdaptiveChoiceGroup(
                 options = listOf("h264" to "H.264", "hevc" to stringResource(R.string.phone_prefer_hevc)),
@@ -1221,6 +1237,11 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
     )
     Text(
         text = stringResource(R.string.phone_frame_rate_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = TextSecondary,
+    )
+    Text(
+        text = stringResource(R.string.phone_video_fps_old_phone_hint),
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
     )
@@ -1288,6 +1309,31 @@ private fun ScreenResourceSection() {
                     HyperCarRepo.log("SCREEN-LIFECYCLE: 实验开关=${if (it) "开" else "关"}，下次连接生效")
                 },
             )
+        }
+    }
+}
+
+/** Android 11 锁屏会让地图虚拟屏被锁屏界面盖住；投屏期间改用亮屏 + 纯黑遮罩。 */
+@Composable
+private fun KeepAwakeSection() {
+    val context = LocalContext.current
+    var keepAwake by rememberSaveable { mutableStateOf(SettingsStore.projectionKeepAwake) }
+    GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
+        SwitchRow(
+            title = stringResource(R.string.phone_keep_awake_setting),
+            subtitle = stringResource(R.string.phone_keep_awake_hint),
+            checked = keepAwake,
+            onCheckedChange = {
+                SettingsStore.projectionKeepAwake = it
+                keepAwake = it
+                io.github.hypercar.carui.ProjectionKeepAwake.settingChanged(context)
+            },
+        )
+        TextButton(
+            onClick = { io.github.hypercar.carui.ProjectionKeepAwake.openBlackout(context, reason = "settings") },
+            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
+        ) {
+            Text(stringResource(R.string.phone_keep_awake_open), style = MaterialTheme.typography.labelMedium)
         }
     }
 }

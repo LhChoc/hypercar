@@ -1,4 +1,4 @@
-﻿package io.github.hypercar.settings
+package io.github.hypercar.settings
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -159,6 +159,16 @@ object SettingsStore {
         editor.apply()
         SettingsRevision.bump()
     }
+
+    /**
+     * 自绘投屏期间保持手机亮屏，并在采音就绪后自动进入纯黑遮罩（AMOLED 近似息屏）。
+     * Android 11 的地图虚拟屏不能设为 ALWAYS_UNLOCKED/TRUSTED，一旦锁屏就被锁屏界面盖住、
+     * 地图被暂停；12+ 有显示组隔离，默认关闭。
+     */
+    var projectionKeepAwake: Boolean
+        get() = p().getBoolean("projection_keep_awake",
+            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S)
+        set(v) = p().edit().putBoolean("projection_keep_awake", v).apply()
 
     /** 实验：根据主屏使用权建立或释放视频通道。 */
     var screenResourceLifecycle: Boolean
@@ -417,6 +427,15 @@ object SettingsStore {
     var videoFps: Int
         get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
+
+    /**
+     * 视频码率上限（kbps）。0 = 自动（沿用 [VideoEncodingPlan.bitrate] 公式，与旧版本完全一致）；
+     * 其它值只压低首页/地图编码器码率。下次连接或编码器重建时生效。
+     */
+    var videoBitrateKbps: Int
+        get() = p().getInt("video_bitrate_kbps", 0).takeIf { it in VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS } ?: 0
+        set(v) = p().edit().putInt("video_bitrate_kbps",
+            v.takeIf { it in VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS } ?: 0).apply()
 
     internal var projectionTarget: ProjectionTarget
         get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay

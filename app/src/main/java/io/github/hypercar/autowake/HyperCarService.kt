@@ -349,7 +349,19 @@ class HyperCarService : Service() {
             open,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
         )
+        // 自绘投屏的纯黑遮罩手动入口：后台自动打开被系统拦下时，从通知点开总是允许的。
+        val blackout = if (!starting && io.github.hypercar.settings.SettingsStore.projectionKeepAwake &&
+            io.github.hypercar.settings.SettingsStore.carSource == "car_ui") {
+            android.app.PendingIntent.getActivity(
+                this,
+                2,
+                Intent(this, io.github.hypercar.carui.PhoneBlackoutActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+        } else null
         return NotificationCompat.Builder(this, HyperCarApp.CHANNEL_LINK)
+            .apply { if (blackout != null) addAction(0, getString(R.string.phone_blackout_notification_action), blackout) }
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle(getString(R.string.notification_link_title))
             .setContentText(when {
