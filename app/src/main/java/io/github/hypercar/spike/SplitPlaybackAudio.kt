@@ -32,20 +32,34 @@ internal class SplitPlaybackAudio {
         return try {
             val (mediaRule, navigationRule) = playbackUidRules(navigationUid)
             val policy = PolicyInputFactory(context, wechat != null)
-            val mediaInput = policy.open(mediaRule)
+            // 12+：与原逻辑相同，两条轨各打开、开始一次。Android 11：创建和开始都要求 uid 在前台，
+            // 失败时在 shell 前台窗口内整体重试；每次失败都先释放本次打开的两条策略轨。
+            val (mediaInput, nav) = Api30ShellAudio.createAndStart {
+                val mediaLane = policy.open(mediaRule)
+                val navLane = try { policy.open(navigationRule) } catch (error: Exception) {
+                    mediaLane.close()
+                    throw error
+                }
+                try {
+                    listOf(mediaLane.record, navLane.record).forEach { record ->
+                        record.startRecording()
+                        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
+                    }
+                    mediaLane to navLane
+                } catch (error: Exception) {
+                    navLane.close()
+                    mediaLane.close()
+                    throw error
+                }
+            }
             val media = PlaybackMediaRecorder(mediaInput, policy.audio, replacesPolicy = true) {
                 // Re-opening the old sink leaves the same remote output and its lost patch.
                 policy.open(mediaRule)
             }
             current.media = media
             cleanup.own { media.close() }
-            val nav = policy.open(navigationRule)
             cleanup.own { nav.close() }
             val records = listOf(mediaInput.record, nav.record)
-            records.forEach { record ->
-                record.startRecording()
-                check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
-            }
             val pipes = records.map {
                 ParcelFileDescriptor.createPipe().also { pipe -> pipe.forEach { fd -> cleanup.own { fd.close() } } }
             }
@@ -59,7 +73,8 @@ internal class SplitPlaybackAudio {
                 wechat.listen()
             }
             session = current
-            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK"
+            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK" +
+                Api30ShellAudio.lastStartDetail.let { if (it.isEmpty()) "" else "; $it" }
             records.forEachIndexed { lane, record ->
                 Thread({ read(current, lane, record, pipes[lane][1], timedMedia && lane == 0) },
                     if (lane == 0) "hypercar-media-policy" else "hypercar-nav-policy")
@@ -128,7 +143,11 @@ internal class SplitPlaybackAudio {
                     val recordBuilder = AudioRecord.Builder()
                     AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(recordBuilder, shell)
                     contextualSink.invoke(policy, mix, recordBuilder)
-                } else policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
+                } else Api30ShellAudio.withShellOpPackage(shell) {
+                    // Android 11 的 createAudioRecordSink(mix) 内部走 AudioRecord 构造器，AppOps 包名取
+                    // ActivityThread.currentOpPackageName()；12+ 时 withShellOpPackage 直通。
+                    policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
+                }
                 val record = sink as? AudioRecord ?: error("policy sink unavailable")
                 cleanup.own { record.release() }
                 cleanup.own { record.stop() }
