@@ -169,6 +169,7 @@ fun SettingsScreen(
                         AudioSection()
                         ResolutionSection()
                         ScreenResourceSection()
+                        KeepAwakeSection()
                     }
                     SettingsPage.CarUi -> {
                         var showProjectionApps by rememberSaveable { mutableStateOf(false) }

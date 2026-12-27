@@ -185,4 +185,17 @@ class VideoEncodingPlanTest {
         assertEquals(720, plan.height)
         assertEquals(24, plan.fps)
     }
+
+    @Test fun bitrateCapOnlyLowersTheAutomaticBitrate() {
+        val bmw = VideoEncodingPlan.fit(2736, 800, 60)
+        // 自动档（0）与旧公式完全一致。
+        assertEquals(8_000_000, bmw.bitrate)
+        assertEquals(bmw.bitrate, bmw.cappedBitrate(0))
+        assertEquals(4_000_000, bmw.cappedBitrate(4000))
+        assertEquals(3_000_000, VideoEncodingPlan.fit(2736, 800, 30).cappedBitrate(3000))
+        // 上限高于自动码率时不抬高。
+        val small = VideoEncodingPlan.fit(1280, 720, 30)
+        assertEquals(small.bitrate, small.cappedBitrate(6000))
+        assertTrue(VideoEncodingPlan.BITRATE_CAP_OPTIONS_KBPS.first() == 0)
+    }
 }

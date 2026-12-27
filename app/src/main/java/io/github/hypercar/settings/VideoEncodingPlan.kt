@@ -34,6 +34,10 @@ internal fun carWithProvisionalSourceMaxEdge(supportFor: (VideoEncodingPlan) -> 
 data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val densityDpi: Int) {
     val bitrate: Int get() = (width.toLong() * height * fps / 5).coerceIn(2_000_000L, 8_000_000L).toInt()
 
+    /** 用户码率上限（kbps，0=自动）：只压低自动公式的结果，从不抬高。 */
+    fun cappedBitrate(capKbps: Int): Int =
+        if (capKbps > 0) minOf(bitrate.toLong(), capKbps * 1000L).toInt() else bitrate
+
     fun withReceiverMaxFps(limit: Int?): VideoEncodingPlan =
         if (limit != null && limit in 1 until fps) copy(fps = limit) else this
 
@@ -108,6 +112,9 @@ data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val 
 
     companion object {
         internal const val DEFAULT_FPS = 30
+
+        /** 设置页可选码率上限（kbps）；0 = 自动（沿用 [bitrate] 公式）。 */
+        val BITRATE_CAP_OPTIONS_KBPS = listOf(0, 6000, 5000, 4000, 3000)
 
         fun fit(viewportWidth: Int, viewportHeight: Int, requestedFps: Int = DEFAULT_FPS): VideoEncodingPlan {
             // Reject pathological dimensions; do not apply a software encoding pixel budget.
