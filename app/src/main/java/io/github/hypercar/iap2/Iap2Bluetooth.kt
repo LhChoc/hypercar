@@ -1,6 +1,5 @@
 package io.github.hypercar.iap2
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -12,7 +11,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.BtProfiles
@@ -24,6 +22,7 @@ import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.session.T113Reconnect
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.net.PhoneIdentitySnapshot
+import io.github.hypercar.perm.AppPermissions
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -501,9 +500,8 @@ class Iap2Bluetooth internal constructor(
 
     private val sessionStarts = java.util.concurrent.atomic.AtomicInteger(0)
 
-    fun hasPermission(): Boolean =
-        appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
+    // Android 11 没有 BLUETOOTH_CONNECT（直接查恒为拒绝），安装时的 BLUETOOTH 即可建 RFCOMM。
+    fun hasPermission(): Boolean = AppPermissions.hasBluetoothConnect(appContext)
 
     /** 启动监听（入站）+ 出站循环。返回 false 表示蓝牙不可用/缺权限。 */
     @SuppressLint("MissingPermission")

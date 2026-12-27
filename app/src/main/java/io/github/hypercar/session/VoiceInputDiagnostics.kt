@@ -38,6 +38,8 @@ internal class VoiceInputTimeline(private val attempt: Long) {
     }
 }
 
+// TYPE_BLE_HEADSET 为 API 31 内联常量，仅用于音频类型字符串映射。
+@android.annotation.SuppressLint("InlinedApi")
 private fun AudioRecordingConfiguration.inputDescription(): String {
     val device = when (val type = runCatching { audioDevice?.type }.getOrNull()) {
         null, AudioDeviceInfo.TYPE_UNKNOWN -> "unknown"

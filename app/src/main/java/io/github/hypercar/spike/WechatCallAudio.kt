@@ -74,7 +74,8 @@ internal class WechatCallAudio(
 
     // Scope both policies to WeChat. Explicit builders supply the shell attribution on Android 17.
     private fun endpoint(input: Boolean, cleanup: PlaybackCaptureCleanup): Any {
-        if (Build.VERSION.SDK_INT < 37) error("WeChat redirection requires Android 17")
+        // 用显式 throw 代替 stdlib error()，便于 lint ApiDetector 识别下方 setContext（API 31）仅在 37+ 执行。
+        if (Build.VERSION.SDK_INT < 37) throw IllegalStateException("WeChat redirection requires Android 17")
         fun cls(name: String) = Class.forName("android.media.audiopolicy.$name")
         val rule = cls("AudioMixingRule")
         val rb = cls("AudioMixingRule\$Builder")

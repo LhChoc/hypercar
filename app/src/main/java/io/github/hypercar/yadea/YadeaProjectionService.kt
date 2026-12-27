@@ -65,6 +65,8 @@ internal data class YadeaSessionState(
 
 internal data class YadeaAudioOutput(val id: Int, val label: String)
 
+// TYPE_BLE_HEADSET / TYPE_BLE_SPEAKER 为 API 31 内联常量；Android 11 不会回报这两类设备。
+@android.annotation.SuppressLint("InlinedApi")
 internal fun yadeaAudioOutputs(context: Context): List<YadeaAudioOutput> = runCatching {
     val audio = context.getSystemService(AudioManager::class.java)
     audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).mapNotNull { device ->

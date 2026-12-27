@@ -2,6 +2,7 @@ package io.github.hypercar.spike;
 
 import android.annotation.SuppressLint;
 import android.os.Binder;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Parcelable;
@@ -10,6 +11,8 @@ import android.os.RemoteException;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyCallback;
 import android.util.Log;
+
+import androidx.annotation.RequiresApi;
 
 import java.lang.reflect.Method;
 import java.util.LinkedHashSet;
@@ -44,6 +47,8 @@ final class ShellTelephonyRegistry {
         void onState(int ringing, int foreground, int background);
     }
 
+    // TelephonyCallback 和 listenWithEventList 都是 API 31 起才有；调用方在 API 30 不构造本类。
+    @RequiresApi(Build.VERSION_CODES.S)
     ShellTelephonyRegistry() throws Exception {
         Method getService = Class.forName("android.os.ServiceManager").getMethod("getService", String.class);
         binder = Objects.requireNonNull((IBinder) getService.invoke(null, "telephony.registry"));

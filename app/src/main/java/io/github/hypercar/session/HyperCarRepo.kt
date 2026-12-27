@@ -22,9 +22,12 @@ import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.RemoteProfiles
 import android.net.NetworkRequest
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.autowake.AutoStart
 import io.github.hypercar.autowake.CarCompanionWake
 import io.github.hypercar.bluetooth.CarProfileGuard
@@ -788,6 +791,60 @@ object HyperCarRepo {
     )
     @Volatile private var wifiReconnectMonitor: WifiStandbyMonitor? = null
     private var wifiReconnectCheck: Job? = null
+
+    /**
+     * Wi-Fi 回调的业务体。`NetworkCallback(int)` 构造器是 API 31 新增的，Android 11 上调用即
+     * NoSuchMethodError；而 Kotlin 不能在运行时选择父类构造器，所以业务体放在这里，
+     * 由 [wifiNetworkCallback] 按版本套上对应的系统回调壳。
+     */
+    private open class WifiNetworkEvents {
+        /** 实际注册给系统的回调对象；`===` 身份比较与注销都必须用它，而不是 this。 */
+        lateinit var registered: ConnectivityManager.NetworkCallback
+        open fun onAvailable(network: Network) {}
+        open fun onBlockedStatusChanged(network: Network, blocked: Boolean) {}
+        open fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {}
+        open fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {}
+        open fun onLost(network: Network) {}
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private class LocationInfoNetworkCallback(private val events: WifiNetworkEvents) :
+        ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+        override fun onAvailable(network: Network) = events.onAvailable(network)
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) =
+            events.onBlockedStatusChanged(network, blocked)
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+            events.onCapabilitiesChanged(network, caps)
+        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) =
+            events.onLinkPropertiesChanged(network, properties)
+        override fun onLost(network: Network) = events.onLost(network)
+    }
+
+    private class PlainNetworkCallback(private val events: WifiNetworkEvents) : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = events.onAvailable(network)
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) =
+            events.onBlockedStatusChanged(network, blocked)
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+            events.onCapabilitiesChanged(network, caps)
+        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) =
+            events.onLinkPropertiesChanged(network, properties)
+        override fun onLost(network: Network) = events.onLost(network)
+    }
+
+    /**
+     * 12+ 需要 FLAG_INCLUDE_LOCATION_INFO 才在回调里给出 SSID/BSSID；Android 11 没有该构造器，
+     * 但持有精确定位权限时系统默认就附带这些字段，无参构造即等价。flag=0 与无参构造在 12+ 上相同。
+     */
+    private fun wifiNetworkCallback(events: WifiNetworkEvents, includeLocationInfo: Boolean = true): ConnectivityManager.NetworkCallback {
+        val callback = if (includeLocationInfo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            LocationInfoNetworkCallback(events)
+        } else {
+            PlainNetworkCallback(events)
+        }
+        events.registered = callback
+        return callback
+    }
+
     private data class RecoveryApProof(val advertiser: CarPlayCtrlAdvertiser, val network: Network, val receiver: String,
                                        val bssid: String?)
     private data class SessionWifiObservation(val monitor: ConnectivityManager.NetworkCallback, val network: Network,
@@ -3389,30 +3446,29 @@ object HyperCarRepo {
                 recoveryApProof.set(RecoveryApProof(advertiser, expected, verifiedCredentialHotspot.peer, bssid))
             }
         }
-        val callback = object : ConnectivityManager.NetworkCallback(
-            if (bmwRecovery) ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO else 0,
-        ) {
+        // 身份比较一律用 registered（真正注册给系统的回调壳），见 [WifiNetworkEvents]。
+        val events = object : WifiNetworkEvents() {
             private var lastCapabilities: String? = null
             private var lastLink: String? = null
             override fun onAvailable(network: Network) {
-                if (network == expected && sessionNetworkMonitor === this) reusedTrace?.available(network)
+                if (network == expected && sessionNetworkMonitor === registered) reusedTrace?.available(network)
             }
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
-                if (network != expected || sessionNetworkMonitor !== this || wifiLosses !== losses) return
+                if (network != expected || sessionNetworkMonitor !== registered || wifiLosses !== losses) return
                 noteNetworkEvent(losses, network, if (blocked) NetworkEvent.ACCESS_BLOCKED else NetworkEvent.ACCESS_ALLOWED,
                     trace = networkTrace)
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                if (network != expected || sessionNetworkMonitor !== this) return
+                if (network != expected || sessionNetworkMonitor !== registered) return
                 networkTrace.sampleRadio(caps)
                 if (lastCapabilities == null) noteNetworkEvent(losses, network, NetworkEvent.ATTACHED, trace = networkTrace)
                 val wifiInfo = if (bmwRecovery) caps.transportInfo as? android.net.wifi.WifiInfo else null
                 if (bmwRecovery && boundNetwork == network && wifiLosses === losses) {
                     ctrlAdvertiser?.takeIf { it.attemptId == losses.attempt }?.let { advertiser ->
                         advertiser.observeNetworkProof(network) observe@{
-                            if (sessionNetworkMonitor !== this || boundNetwork != network || wifiLosses !== losses ||
+                            if (sessionNetworkMonitor !== registered || boundNetwork != network || wifiLosses !== losses ||
                                 ctrlAdvertiser !== advertiser) return@observe false
-                            sessionWifiObservation = SessionWifiObservation(this, network, wifiInfo)
+                            sessionWifiObservation = SessionWifiObservation(registered, network, wifiInfo)
                             val ssid = CarWifiPolicy.visibleSsid(wifiInfo?.ssid)
                             val bssid = CarWifiApMemory.normalize(wifiInfo?.bssid)
                             val proof = recoveryApProof.get()?.takeIf { it.advertiser === advertiser && it.network == network }
@@ -3446,10 +3502,10 @@ object HyperCarRepo {
                 }
             }
             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
-                if (network != expected || sessionNetworkMonitor !== this) return
+                if (network != expected || sessionNetworkMonitor !== registered) return
                 ctrlAdvertiser?.let { advertiser ->
                     synchronized(advertiser) {
-                        if (sessionNetworkMonitor === this && boundNetwork == network && ctrlAdvertiser === advertiser)
+                        if (sessionNetworkMonitor === registered && boundNetwork == network && ctrlAdvertiser === advertiser)
                             advertiser.networkAddresses(network, properties.linkAddresses.map { it.address }.toSet())
                     }
                 }
@@ -3459,9 +3515,9 @@ object HyperCarRepo {
             override fun onLost(network: Network) {
                 val observedUptime = SystemClock.uptimeMillis()
                 val observedAt = SystemClock.elapsedRealtimeNanos()
-                if (network != expected || sessionNetworkMonitor !== this) return
+                if (network != expected || sessionNetworkMonitor !== registered) return
                 noteNetworkEvent(losses, network, NetworkEvent.MONITOR_LOST, at = observedAt / 1_000_000, trace = networkTrace)
-                val owner = this
+                val owner = registered
                 if (verifyLoss && wifiLosses === losses) {
                     noteBmwWifiLoss(losses.attempt, network, observedUptime,
                         engineCallbacks.diagnosticOwner(), "session_monitor")
@@ -3480,7 +3536,7 @@ object HyperCarRepo {
 
             private fun confirmMonitorLoss(network: Network, lostSockets: SessionSocketLease<Network>?, cutoff: RfcommClose?,
                                           confirmRequestLoss: () -> Unit) {
-                val owner = this
+                val owner = registered
                 if (sessionNetworkMonitor !== owner || wifiLosses !== losses) return
                 confirmRequestLoss()
                 recordWifiLoss(losses, network)
@@ -3509,6 +3565,7 @@ object HyperCarRepo {
             }
         }
         losses.networkTrace = networkTrace
+        val callback = wifiNetworkCallback(events, includeLocationInfo = bmwRecovery)
         sessionNetworkMonitor = callback
         runCatching { cm.registerNetworkCallback(NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback) }
@@ -3525,7 +3582,7 @@ object HyperCarRepo {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
         val signals = WifiReconnectSignals()
         val stations = java.util.concurrent.ConcurrentHashMap<Network, android.net.wifi.WifiInfo>()
-        val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+        val callback = wifiNetworkCallback(object : WifiNetworkEvents() {
             override fun onAvailable(network: Network) = signals.available(network.networkHandle)
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 updateWifiStation(stations, network, caps)
@@ -3543,7 +3600,7 @@ object HyperCarRepo {
                     }
                 }
             }
-        }
+        })
         val monitor = WifiStandbyMonitor(callback, signals, stations)
         runCatching {
             cm.registerNetworkCallback(NetworkRequest.Builder()
@@ -3824,8 +3881,8 @@ object HyperCarRepo {
 
         private fun resolveTarget(wakePeer: String?, target: String? = this.target): BluetoothDevice? {
             if (profile.allowOutboundIap2 || !(compatibility || id85 || id6 && !target.isNullOrBlank())) return null
-            if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
-                return null
+            // Android 11 没有 BLUETOOTH_CONNECT（直接查恒为拒绝），统一走分版本判断。
+            if (!AppPermissions.hasBluetoothConnect(context)) return null
             return runCatching {
                 val devices = context.getSystemService(BluetoothManager::class.java).adapter.bondedDevices
                 if (compatibilityTarget != null) {
@@ -3879,8 +3936,7 @@ object HyperCarRepo {
                         (!firstPair || carSelection == projectionTargetEpoch.captureCarSelection() &&
                             !SettingsStore.isCarPaired(peer.address))
                     while (waiting() && !probe.finished && !probe.attempted) {
-                        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
-                            break
+                        if (!AppPermissions.hasBluetoothConnect(context)) break
                         if (peer.bondState != BluetoothDevice.BOND_BONDED) break
                         val network = boundNetwork
                         val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
@@ -3917,7 +3973,7 @@ object HyperCarRepo {
                     val currentProbe = probes.select(selected.generation) ?: return
                     val address = selected.target
                     if (address != null && !currentProbe.finished && !currentProbe.attempted &&
-                        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+                        AppPermissions.hasBluetoothConnect(context)) {
                         val peer = knownPeer?.takeIf { it.first == selected.generation &&
                             it.second.bondState == BluetoothDevice.BOND_BONDED }?.second
                             ?: resolveTarget(wakePeer = null, target = address)?.also {
@@ -3992,8 +4048,7 @@ object HyperCarRepo {
                 return
             }
         }
-        val bluetoothPermission = context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val bluetoothPermission = AppPermissions.hasBluetoothConnect(context)
         val dependencies = ConnectionPreflight.State(
             bluetoothEnabled = runCatching { context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled }.getOrNull(),
             bluetoothPermission = bluetoothPermission,
@@ -6018,7 +6073,7 @@ object HyperCarRepo {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED ||
             context.getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled != true) return absent
         val ssid = kotlinx.coroutines.CompletableDeferred<String?>()
-        val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+        val callback = wifiNetworkCallback(object : WifiNetworkEvents() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (network != candidate || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
@@ -6030,7 +6085,7 @@ object HyperCarRepo {
             override fun onLost(network: Network) {
                 if (network == candidate) ssid.complete(null)
             }
-        }
+        })
         val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
         if (runCatching { cm.registerNetworkCallback(request, callback) }.isFailure) return absent
         val observed = try {
@@ -8921,7 +8976,7 @@ object HyperCarRepo {
         }
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val fastWatch = if (bmwRecovery && cm != null) {
-            val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+            val callback = wifiNetworkCallback(object : WifiNetworkEvents() {
                 private fun wake(network: Network) {
                     if (sessionLive.get() && connectionAttemptId == diagnosticId &&
                         ctrlAdvertiser === advertiser && boundNetwork.let { it == null || it == network }) networkWake.trySend(Unit)
@@ -8936,7 +8991,7 @@ object HyperCarRepo {
                     wake(network)
                 }
                 override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) = wake(network)
-            }
+            })
             runCatching {
                 cm.registerNetworkCallback(NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback)

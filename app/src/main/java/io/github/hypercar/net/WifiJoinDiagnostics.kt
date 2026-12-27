@@ -49,7 +49,10 @@ internal class WifiJoinDiagnostics(
     private val started = SystemClock.elapsedRealtime()
     private val app = context.applicationContext
     private val wifi = app.getSystemService(WifiManager::class.java)
-    private val multiSta = runCatching { wifi?.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
+    // 查询接口为 API 31；Android 11 没有 local-only 多 STA 并发，specifier 与主 Wi-Fi 共用单个 STA。
+    private val multiSta: Boolean? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        runCatching { wifi?.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrNull()
+    } else if (wifi != null) false else null
     private var previousStation: String? = null
     private var removeListener: (() -> Unit)? = null
     private val failureEvidence = SpecifierJoinFailure.Evidence()

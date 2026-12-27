@@ -42,10 +42,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import android.Manifest
 import android.bluetooth.BluetoothAdapter
-import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
+import io.github.hypercar.perm.AppPermissions
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -91,12 +89,10 @@ internal fun TargetCarSection() {
     }
     // 已配对设备（下拉候选）。BLUETOOTH_CONNECT 未授予时给空表，
     // 保留未指定目标和历史记录，不执行主动扫描。
+    // Android 11 没有 BLUETOOTH_CONNECT（直接检查恒为拒绝），读配对列表只需安装时的 BLUETOOTH。
     val bonded = remember(expanded) {
         runCatching {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.BLUETOOTH_CONNECT,
-            ) == PackageManager.PERMISSION_GRANTED
+            val granted = AppPermissions.hasBluetoothConnect(context)
             if (!granted) {
                 emptyList<PairedReceiver>()
             } else {

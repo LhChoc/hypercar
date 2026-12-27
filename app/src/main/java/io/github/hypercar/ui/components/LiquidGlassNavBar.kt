@@ -135,9 +135,14 @@ fun LiquidGlassNavBar(
 
     val barContentLayer = rememberGraphicsLayer()
     val hardware = LocalView.current.isHardwareAccelerated
-    val shaders = remember(hardware) {
-        if (Build.VERSION.SDK_INT >= 33 && useGlassShaders(Build.VERSION.SDK_INT, hardware)) {
-            glassOrNull { NavShaders() }
+    // 重要：Android 11（API 30）不存在 android.graphics.RenderEffect / RuntimeShader。
+    // Compose 的 inline remember 会在字节码里对返回值发 check-cast；哪怕分支返回 null，
+    // ART 执行 check-cast 仍会解析目标类型并直接抛 NoClassDefFoundError 导致启动闪退。
+    // 因此 Composable 主体里只能出现纯接口类型（NavBackdropRenderer / NavBlurHandle）和
+    // Compose 自带的 RenderEffect，把所有平台类隔离到 @RequiresApi(S/33) 实现类内部。
+    val backdropRenderer: NavBackdropRenderer? = remember(hardware) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hardware) {
+            createNavBackdropRenderer()
         } else null
     }
 
@@ -191,20 +196,20 @@ fun LiquidGlassNavBar(
 
             val selectedSlot = logicalTab(clampedSelected, items.size, rtl)
             val targetCenterX = innerPadPx + slotWidthPx * (selectedSlot + 0.5f)
-            val blur = remember(density, dark, hardware, projectionBusy) {
+            val blur: NavBlurHandle? = remember(backdropRenderer, density, dark, projectionBusy) {
                 val radius = with(density) {
                     (if (projectionBusy) 7.dp else if (dark) 14.dp else 11.dp).toPx()
                 }
-                if (hardware) glassOrNull {
-                    AndroidRenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)
+                backdropRenderer?.createBlur(radius)
+            }
+            val outerEffect = remember(backdropRenderer, blur, barWidthPx, barHeightPx, dark) {
+                if (backdropRenderer != null && blur != null && barHeightPx > 0) {
+                    backdropRenderer.outer(blur, barWidthPx, barHeightPx, dark)
                 } else null
             }
-            val outerEffect = remember(shaders, blur, barWidthPx, barHeightPx, dark) {
-                if (Build.VERSION.SDK_INT >= 33 && shaders != null && blur != null && barHeightPx > 0) {
-                    glassOrNull { shaders.outer(blur, barWidthPx, barHeightPx, dark) }
-                } else null
+            val backdropEffect = outerEffect ?: remember(blur) {
+                blur?.asCompose()
             }
-            val backdropEffect = outerEffect ?: remember(blur) { blur?.asComposeRenderEffect() }
             val animatedCenterX by animateFloatAsState(
                 targetValue = if (isDragging) dragCenterX else targetCenterX,
                 animationSpec = if (isDragging) {
@@ -225,9 +230,9 @@ fun LiquidGlassNavBar(
             val lensHeightDp = minOf(maxHeight, 46.dp * (1f + 0.18f * dragProgress))
             val lensWidthPx = with(density) { lensWidthDp.toPx() }
             val lensHeightPx = with(density) { lensHeightDp.toPx() }
-            val lensEffect = remember(shaders, lensWidthPx, lensHeightPx, dark, dragProgress) {
-                if (Build.VERSION.SDK_INT >= 33 && shaders != null && dragProgress > 0f && lensHeightPx > 0f) {
-                    glassOrNull { shaders.lens(lensWidthPx, lensHeightPx, dark, dragProgress) }
+            val lensEffect = remember(backdropRenderer, lensWidthPx, lensHeightPx, dark, dragProgress) {
+                if (backdropRenderer != null && dragProgress > 0f && lensHeightPx > 0f) {
+                    backdropRenderer.lens(lensWidthPx, lensHeightPx, dark, dragProgress)
                 } else null
             }
             val activeTabIndex = if (isDragging) hoveredIndex else clampedSelected
@@ -515,6 +520,56 @@ fun LiquidGlassNavBar(
                     .border(1.1.dp, lensRimBrush, CircleShape),
             )
         }
+    }
+}
+
+private interface NavBlurHandle {
+    fun asCompose(): androidx.compose.ui.graphics.RenderEffect?
+}
+
+private interface NavBackdropRenderer {
+    fun createBlur(radius: Float): NavBlurHandle?
+    fun outer(blur: NavBlurHandle, width: Float, height: Float, dark: Boolean): androidx.compose.ui.graphics.RenderEffect?
+    fun lens(width: Float, height: Float, dark: Boolean, progress: Float): androidx.compose.ui.graphics.RenderEffect?
+}
+
+@RequiresApi(Build.VERSION_CODES.S)
+private fun createNavBackdropRenderer(): NavBackdropRenderer =
+    if (Build.VERSION.SDK_INT >= 33 && useGlassShaders(Build.VERSION.SDK_INT, true)) {
+        NavBackdropRendererT()
+    } else {
+        NavBackdropRendererS()
+    }
+
+@RequiresApi(Build.VERSION_CODES.S)
+private class NavBlurHandleS(val raw: AndroidRenderEffect) : NavBlurHandle {
+    override fun asCompose(): androidx.compose.ui.graphics.RenderEffect = raw.asComposeRenderEffect()
+}
+
+@RequiresApi(Build.VERSION_CODES.S)
+private open class NavBackdropRendererS : NavBackdropRenderer {
+    override fun createBlur(radius: Float): NavBlurHandle? = glassOrNull {
+        NavBlurHandleS(AndroidRenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
+    }
+
+    override fun outer(blur: NavBlurHandle, width: Float, height: Float, dark: Boolean): androidx.compose.ui.graphics.RenderEffect? = null
+
+    override fun lens(width: Float, height: Float, dark: Boolean, progress: Float): androidx.compose.ui.graphics.RenderEffect? = null
+}
+
+@RequiresApi(33)
+private class NavBackdropRendererT : NavBackdropRendererS() {
+    private val shaders = glassOrNull { NavShaders() }
+
+    override fun outer(blur: NavBlurHandle, width: Float, height: Float, dark: Boolean): androidx.compose.ui.graphics.RenderEffect? {
+        val raw = (blur as? NavBlurHandleS)?.raw ?: return null
+        val s = shaders ?: return null
+        return glassOrNull { s.outer(raw, width, height, dark) }
+    }
+
+    override fun lens(width: Float, height: Float, dark: Boolean, progress: Float): androidx.compose.ui.graphics.RenderEffect? {
+        val s = shaders ?: return null
+        return glassOrNull { s.lens(width, height, dark, progress) }
     }
 }
 

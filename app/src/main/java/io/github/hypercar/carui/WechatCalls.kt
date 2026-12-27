@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 
+// CALL_TYPE_* 为 API 31 内联常量；Android 11 上调用方传入 style=0，不会命中前两分支。
+@android.annotation.SuppressLint("InlinedApi")
 internal fun wechatNotificationState(channel: String?, call: Boolean, ongoing: Boolean, insistent: Boolean,
     style: Int): Iap2CallState? = when {
     style == Notification.CallStyle.CALL_TYPE_INCOMING -> Iap2CallState.RINGING

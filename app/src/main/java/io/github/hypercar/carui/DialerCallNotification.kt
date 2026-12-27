@@ -83,14 +83,15 @@ internal data class DialerCallNotification(
                 .firstOrNull()
         }
 
-        fun isCallStyle(notification: Notification): Boolean =
+        // Notification.CallStyle 是 API 31 新增；Android 11 上不存在该模板，直接视为非 CallStyle。
+        fun isCallStyle(notification: Notification): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             notification.extras.getString(Notification.EXTRA_TEMPLATE) == Notification.CallStyle::class.java.name
 
         @Suppress("DEPRECATION") // API 31 lacks getParcelable(key, Class).
         private fun fromNotification(context: Context, sbn: StatusBarNotification, xiaomi: Boolean): DialerCallNotification? {
             val notification = sbn.notification
             if (notification.visibility == Notification.VISIBILITY_SECRET) return null
-            if (!isCallStyle(notification)) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !isCallStyle(notification)) {
                 return if (xiaomi && sbn.packageName == XIAOMI_IN_CALL_UI) fromXiaomiLegacy(context, sbn) else null
             }
             val extras = notification.extras

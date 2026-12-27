@@ -24,7 +24,10 @@ internal object HeadsetPlayback {
     private val outputs by lazy { player.methods.firstOrNull { it.name == "getAudioDeviceInfos" && it.parameterCount == 0 } }
 
     private fun onlySubmix(config: android.media.AudioPlaybackConfiguration): Boolean {
-        val getter = outputs ?: return config.audioDeviceInfo?.type == Device.TYPE_REMOTE_SUBMIX
+        // AudioPlaybackConfiguration.getAudioDeviceInfo 为 API 31+；Android 11 无法按播放器读取路由，按未确认分流处理。
+        val getter = outputs ?: return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            config.audioDeviceInfo?.type == Device.TYPE_REMOTE_SUBMIX
+        } else false
         val devices = when (val result = getter.invoke(config)) {
             is List<*> -> result
             is Array<*> -> result.asList()
@@ -129,6 +132,8 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
 
     data class Playback(val head: Long, val submitted: Long, val buffer: Int, val capacity: Int, val underruns: Int)
 
+    // TYPE_BLE_HEADSET 为 API 31 内联常量；Android 11 不会回报该类型。
+    @android.annotation.SuppressLint("InlinedApi")
     fun reportLevels(tts: Boolean, route: Int?, playState: Int?, window: M2ProHeadsetLevels.Window,
                      playback: Playback? = null) {
         val device = when (route) {
@@ -159,6 +164,7 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
             } ?: " headFrames=unknown"))
     }
 
+    @android.annotation.SuppressLint("InlinedApi")
     private fun headsetType(type: Int?) =
         type == Device.TYPE_BLUETOOTH_A2DP || type == Device.TYPE_BLE_HEADSET || type == Device.TYPE_HEARING_AID
 
@@ -264,7 +270,7 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
             val speech = HeadsetPlayback.nativeLane(attr.usage, attr.contentType, attr.allowedCapturePolicy) ?: continue
             val lane = if (speech) 1 else 0
             players[lane]++
-            val device = player.audioDeviceInfo
+            val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) player.audioDeviceInfo else null
             // A physical output outside the latest headset snapshot can still be
             // playing during handoff. Only a virtual submix proves diversion.
             if (device?.type == Device.TYPE_REMOTE_SUBMIX) continue

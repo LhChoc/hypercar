@@ -6,7 +6,10 @@ import android.content.pm.PackageManager
 import android.location.LocationListener
 import android.location.LocationManager
 import android.location.LocationRequest
+import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
@@ -71,22 +74,37 @@ private fun passiveGps(context: Context, owner: Long) = callbackFlow<PhoneMotion
         return@callbackFlow
     }
     val listener = LocationListener { fix ->
-        if (fix.provider == LocationManager.GPS_PROVIDER && !fix.isMock && HyperCarRepo.projectionOwner.value == owner) {
+        // Location.isMock 为 API 31+；Android 11 沿用 isFromMockProvider。
+        @Suppress("DEPRECATION")
+        val isMock = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) fix.isMock else fix.isFromMockProvider
+        if (fix.provider == LocationManager.GPS_PROVIDER && !isMock && HyperCarRepo.projectionOwner.value == owner) {
             trySend(PhoneMotion(fix.elapsedRealtimeNanos,
                 if (fix.hasSpeed()) fix.speed.toDouble() else null,
                 if (fix.hasBearing()) fix.bearing.toDouble() else null))
         }
     }
-    val request = LocationRequest.Builder(LocationRequest.PASSIVE_INTERVAL)
-        .setMinUpdateIntervalMillis(500L).build()
     try {
-        manager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, request, context.mainExecutor, listener)
+        // LocationRequest.Builder 与带 Executor 的 requestLocationUpdates 为 API 31+；
+        // 抽到独立 @RequiresApi(S) 辅助函数，避免 Android 11 上 ART 验证/加载 LocationRequest。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            registerPassiveLocationApi31(manager, context, listener)
+        } else {
+            manager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 500L, 0f, listener, Looper.getMainLooper())
+        }
     } catch (_: RuntimeException) {
         close()
         return@callbackFlow
     }
     awaitClose { runCatching { manager.removeUpdates(listener) } }
 }.conflate()
+
+@RequiresApi(Build.VERSION_CODES.S)
+@android.annotation.SuppressLint("MissingPermission")
+private fun registerPassiveLocationApi31(manager: LocationManager, context: Context, listener: LocationListener) {
+    val request = LocationRequest.Builder(LocationRequest.PASSIVE_INTERVAL)
+        .setMinUpdateIntervalMillis(500L).build()
+    manager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, request, context.mainExecutor, listener)
+}
 
 // Android GPS timestamps include deep sleep. The car worker uses System.nanoTime instead.
 @OptIn(ExperimentalCoroutinesApi::class)

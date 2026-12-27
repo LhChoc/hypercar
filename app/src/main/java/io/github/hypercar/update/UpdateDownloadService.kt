@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.R
 import io.github.hypercar.ui.MainActivity
@@ -82,7 +83,12 @@ class UpdateDownloadService : Service() {
         val cancel = PendingIntent.getService(this, PROGRESS,
             Intent(this, UpdateDownloadService::class.java).setAction(cancelAction), PendingIntent.FLAG_IMMUTABLE)
         return base(info).setSmallIcon(android.R.drawable.stat_sys_download)
-            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            .apply {
+                // setForegroundServiceBehavior 为 API 31+；Android 11 保持默认前台通知展示时机。
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                }
+            }
             .setContentText(getString(if (request.waiting) R.string.phone_update_waiting else R.string.phone_update_progress, percent))
             .setProgress(100, percent, false).setOngoing(true)
             .addAction(Notification.Action.Builder(null, getString(R.string.phone_cancel), cancel).build())
