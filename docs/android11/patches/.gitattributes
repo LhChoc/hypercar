@@ -1,0 +1,2 @@
+# 补丁按原样保存（LF），避免 Windows 检出时转成 CRLF 导致 git am 套不上。
+* -text
